@@ -131,7 +131,9 @@ func (ix *Index) item(c Candidate, prefix, receiverElem, receiverType string) (C
 	case KindFunction:
 		it.Symbol = ix.functions[c.Name]
 	case KindMacro:
-		it.Symbol = ix.macros[c.Name]
+		if ms := ix.macros[c.Name]; len(ms) > 0 {
+			it.Symbol = ms[0]
+		}
 	case KindEnum:
 		it.Symbol = ix.enumFor(c.Name)
 	case KindValue:

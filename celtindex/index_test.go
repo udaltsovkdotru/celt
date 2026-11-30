@@ -552,31 +552,46 @@ func TestMemberFunctionRepeatedFieldReceiver(t *testing.T) {
 		cel.Function("total",
 			cel.MemberOverload("total_items",
 				[]*cel.Type{cel.ListType(cel.ObjectType("test.pkg.Thing"))}, cel.IntType)),
+		// scalarFn is declared on the scalar element type Thing, not on the list.
+		cel.Function("scalarFn",
+			cel.MemberOverload("scalarFn_thing", []*cel.Type{cel.ObjectType("test.pkg.Thing")}, cel.IntType)),
 		cel.Macros(cel.ReceiverMacro("each_is", 1, receiverMacroNoop)),
 	)
 	if err != nil {
 		t.Fatalf("NewEnv: %v", err)
 	}
 	ix := celtindex.Build(env, fdset)
+	// List-receiver functions apply to a repeated (list) field.
 	if !ix.MemberFunction("bag.items", "total") {
 		t.Error("MemberFunction(bag.items, total) = false, want true (list-receiver fn on repeated field)")
 	}
 	if ix.MemberFunction("bag.single", "total") {
-		t.Error("MemberFunction(bag.single, total) = true, want false (scalar field is not a list)")
+		t.Error("MemberFunction(bag.single, total) = true, want false (list fn on scalar field)")
 	}
-	// A receiver-style macro is a valid member call on a repeated-field receiver
-	// (mirroring FnCands, which offers receiver macros on list fields), but not
-	// on a scalar field of the same message type.
+	// A scalar-element function is valid on a scalar field but NOT on the
+	// repeated field of the same element type (bag.items is a list, not a Thing).
+	if !ix.MemberFunction("bag.single", "scalarFn") {
+		t.Error("MemberFunction(bag.single, scalarFn) = false, want true (element-type fn on scalar field)")
+	}
+	if ix.MemberFunction("bag.items", "scalarFn") {
+		t.Error("MemberFunction(bag.items, scalarFn) = true, want false (element-type fn on repeated field)")
+	}
+	// A receiver-style macro is a valid member call on any field receiver; the
+	// index does not track which receiver types a macro applies to.
 	if !ix.MemberFunction("bag.items", "each_is") {
 		t.Error("MemberFunction(bag.items, each_is) = false, want true (receiver-style macro on repeated field)")
 	}
-	if ix.MemberFunction("bag.single", "each_is") {
-		t.Error("MemberFunction(bag.single, each_is) = true, want false (scalar field is not a list)")
+	if !ix.MemberFunction("bag.single", "each_is") {
+		t.Error("MemberFunction(bag.single, each_is) = false, want true (receiver-style macro on scalar field)")
 	}
 	// An unknown member-function name must resolve to false without panicking:
 	// the misspell linter calls MemberFunction for arbitrary candidate names.
 	if ix.MemberFunction("bag.items", "does_not_exist") {
 		t.Error("MemberFunction(bag.items, does_not_exist) = true, want false")
+	}
+	// A receiver-style macro's arity is indexed alongside its name.
+	if m, ok := ix.Macro("each_is"); !ok || m.ArgCount != 1 {
+		t.Errorf("Macro(each_is) = %+v (ok=%v), want ArgCount 1", m, ok)
 	}
 }
 

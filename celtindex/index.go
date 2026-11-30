@@ -93,7 +93,7 @@ type Index struct {
 	env        *cel.Env              // retained for compile-backed resolution (completion, receiver typing)
 	variables  map[string]*Variable  // name -> variable
 	functions  map[string]*Function  // name -> function
-	macros     map[string]*Macro     // name -> macro
+	macros     map[string][]*Macro   // name -> macro (a name may declare several arities)
 	enums      map[string]*Enum      // fully-qualified name -> enum
 	enumValues map[string]*EnumValue // "EnumFull.Value" -> value
 	fields     map[string]*Field     // "Type.field" -> field
@@ -117,7 +117,7 @@ func Build(env *cel.Env, fdset *descriptorpb.FileDescriptorSet) *Index {
 		env:            env,
 		variables:      map[string]*Variable{},
 		functions:      map[string]*Function{},
-		macros:         map[string]*Macro{},
+		macros:         map[string][]*Macro{},
 		enums:          map[string]*Enum{},
 		enumValues:     map[string]*EnumValue{},
 		fields:         map[string]*Field{},
@@ -168,7 +168,12 @@ func (ix *Index) indexEnv(env *cel.Env) {
 	ix.namespaces["cel"] = true
 	for _, m := range env.Macros() {
 		if name := m.Function(); IsUserIdent(name) {
-			ix.macros[name] = &Macro{Name: name, Desc: macroDescription(m), ReceiverStyle: m.IsReceiverStyle()}
+			ix.macros[name] = append(ix.macros[name], &Macro{
+				Name:          name,
+				Desc:          macroDescription(m),
+				ReceiverStyle: m.IsReceiverStyle(),
+				ArgCount:      m.ArgCount(),
+			})
 			ix.add(name, KindMacro)
 		}
 	}
@@ -459,7 +464,7 @@ func (ix *Index) Valid(name string) bool {
 	if _, ok := ix.functions[name]; ok {
 		return true
 	}
-	if _, ok := ix.macros[name]; ok {
+	if len(ix.macros[name]) > 0 {
 		return true
 	}
 	if ix.enumFor(name) != nil {
@@ -622,9 +627,12 @@ func (ix *Index) memberFnNames(key string) []string {
 // receiverMacroNames returns the receiver-style macro names.
 func (ix *Index) receiverMacroNames() []string {
 	var out []string
-	for name, m := range ix.macros {
-		if m.ReceiverStyle {
-			out = append(out, name)
+	for name, ms := range ix.macros {
+		for _, m := range ms {
+			if m.ReceiverStyle {
+				out = append(out, name)
+				break
+			}
 		}
 	}
 	return out
@@ -656,36 +664,43 @@ func (ix *Index) FnCands(receiver string) []Candidate {
 	return nil
 }
 
-// MemberFunction reports whether receiver declares a member function named
-// name.
+// MemberFunction reports whether receiver declares a member function (or
+// receiver-style macro) named name. It is a name-level gate for the misspell
+// rule: argument count and type mismatches are left to the compile rule.
 func (ix *Index) MemberFunction(receiver, name string) bool {
+	// A receiver-style macro is, by definition, invoked as a member call
+	// (recv.name(...)). The index does not track which receiver types a macro
+	// applies to (macros carry no receiver-type info), so any receiver-style
+	// macro name is accepted; argument/type incompatibilities are caught by the
+	// compile rule.
+	for _, m := range ix.macros[name] {
+		if m.ReceiverStyle {
+			return true
+		}
+	}
 	t := ix.ReceiverTypeName(receiver)
 	if t == "" {
 		return false
 	}
 	f := ix.functions[name]
-	if f != nil {
-		for _, o := range f.Overloads {
-			if o.ReceiverKey == t || o.ReceiverType == t {
-				return true
-			}
-		}
-	}
-	// A repeated-field receiver resolves to its element type (t), but its
-	// member functions and receiver-style macros are declared on the enclosing
-	// list type (e.g. "list[Item]"). Match them the same way the completion
-	// path scopes them — via the field's element type — so a list-receiver
-	// function or macro is recognized on c.items without treating a scalar Item
-	// field as a list.
+	// A repeated-field receiver is a list: only list-scoped overloads apply to
+	// it, even though ReceiverTypeName resolves it to the element type. Without
+	// this, a member function declared on the scalar element type would be
+	// (wrongly) accepted on the repeated field.
 	if rf := ix.fieldByName(lastSegment(receiver)); rf != nil && rf.Repeated {
-		if m, ok := ix.macros[name]; ok && m.ReceiverStyle {
-			return true
-		}
 		if f != nil {
 			for _, o := range f.Overloads {
 				if o.ReceiverKey == "list" || o.ReceiverKey == "list["+rf.Type+"]" {
 					return true
 				}
+			}
+		}
+		return false
+	}
+	if f != nil {
+		for _, o := range f.Overloads {
+			if o.ReceiverKey == t || o.ReceiverType == t {
+				return true
 			}
 		}
 	}
@@ -1142,10 +1157,14 @@ type Function struct {
 
 // Macro documents a macro (a name that expands to another expression).
 // ReceiverStyle reports whether the macro is used as a method (receiver) call.
+// ArgCount is the number of arguments the macro expects; a var-arg macro
+// reports 0. A single name may be declared with several arities, each indexed
+// as its own Macro.
 type Macro struct {
 	Name          string
 	Desc          string
 	ReceiverStyle bool
+	ArgCount      int
 }
 
 // EnumValue documents one value of an enum. EnumShort is the enum's unqualified
@@ -1227,21 +1246,24 @@ func (ix *Index) Function(name string) (Function, bool) {
 
 // Macros returns the environment's macros, sorted by name.
 func (ix *Index) Macros() []Macro {
-	ms := make([]Macro, 0, len(ix.macros))
-	for _, m := range ix.macros {
-		ms = append(ms, *m)
+	var ms []Macro
+	for _, list := range ix.macros {
+		for _, m := range list {
+			ms = append(ms, *m)
+		}
 	}
 	slices.SortFunc(ms, func(a, b Macro) int { return strings.Compare(a.Name, b.Name) })
 	return ms
 }
 
-// Macro returns the macro named name.
+// Macro returns the macro named name (the first declaration when a name has
+// several arities).
 func (ix *Index) Macro(name string) (Macro, bool) {
-	m, ok := ix.macros[name]
-	if !ok {
+	ms := ix.macros[name]
+	if len(ms) == 0 {
 		return Macro{}, false
 	}
-	return *m, true
+	return *ms[0], true
 }
 
 // Enums returns the environment's enum types.
