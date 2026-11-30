@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	descriptorpb "google.golang.org/protobuf/types/descriptorpb"
 
+	"github.com/udaltsovkdotru/celt/celtindex"
 	"github.com/udaltsovkdotru/celt/celtlint"
 )
 
@@ -194,7 +195,7 @@ func TestMisspellNestedChildFieldsAreScoped(t *testing.T) {
 			}
 			items := a.Completion(prefix, 0, len(prefix))
 			contains := func(label string) bool {
-				return slices.ContainsFunc(items, func(item celtlint.CompletionItem) bool { return item.Label == label })
+				return slices.ContainsFunc(items, func(item celtindex.CompletionItem) bool { return item.Label == label })
 			}
 			if !contains(tc.field) || contains(tc.otherField) {
 				t.Errorf("completion = %+v, want %q but not %q", items, tc.field, tc.otherField)

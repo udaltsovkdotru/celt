@@ -6,14 +6,19 @@ import (
 	"github.com/udaltsovkdotru/celt/celtsource"
 )
 
+// Color enables ANSI color in rendered output. It is a package-level flag set
+// by the CLI and read by the colorization helpers.
 var Color bool
 
+// Level is the severity of a finding.
 type Level int
 
 const (
 	// LevelOff disables a rule.
-	LevelOff   Level = -1
-	LevelError Level = iota // 0
+	LevelOff Level = -1
+	// LevelError is a fatal finding.
+	LevelError Level = iota
+	// LevelWarn is a non-fatal finding.
 	LevelWarn
 )
 

@@ -13,11 +13,11 @@ import (
 // renderComprehension renders a Comprehension node back to the macro call that
 // produced it, using the tracked macro-call map. This is fully generic — no
 // macro name or shape is assumed — so any user macro that expands to a
-// comprehension (cel.bind, or a future one) is
-// shown under its own name and arguments. Nested macros inside those arguments
-// are expanded in turn (a comprehension stays as its own call; other macros
-// show their expansion). ok is false when the comprehension has no tracked
-// origin (e.g. an unchecked AST), so the caller omits the expansion.
+// comprehension (cel.bind, or a future one) is shown under its own name and
+// arguments. Nested macros inside those arguments are expanded in turn (a
+// comprehension stays as its own call; other macros show their expansion). ok
+// is false when the comprehension has no tracked origin (e.g. an unchecked
+// AST), so the caller omits the expansion.
 func renderComprehension(e celast.Expr, checked *celast.AST) (string, bool) {
 	if checked == nil {
 		return "", false

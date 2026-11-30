@@ -5,6 +5,7 @@ import (
 	"unicode/utf8"
 )
 
+// Position is a zero-based line and character column in a CEL document.
 type Position struct {
 	Line int
 	Char int
@@ -30,6 +31,8 @@ func nextLineBreak(content string, i int) (idx, after int) {
 	return -1, -1
 }
 
+// OffsetToPos converts a byte offset in content to a Position. Out-of-range
+// offsets clamp to the nearest valid line or character.
 func OffsetToPos(content string, off int) Position {
 	if off < 0 {
 		off = 0
@@ -57,6 +60,8 @@ func OffsetToPos(content string, off int) Position {
 	return Position{Line: line, Char: off - lastLineStart}
 }
 
+// PosToOffset converts a Position in content to a byte offset. Positions past
+// the end of content are clamped to its length.
 func PosToOffset(content string, p Position) int {
 	off := 0
 	for i := 0; i < p.Line && off < len(content); i++ {
@@ -69,6 +74,8 @@ func PosToOffset(content string, p Position) int {
 	return off + p.Char
 }
 
+// UTF16Position converts a byte-column position p on its line to a Position
+// whose Char is the same line's UTF-16 code-unit column.
 func UTF16Position(content string, p Position) Position {
 	start, end := LineByteRange(content, p.Line)
 	line := content[start:end]
@@ -81,6 +88,7 @@ func UTF16Position(content string, p Position) Position {
 	return Position{Line: p.Line, Char: utf16Column(line, p.Char)}
 }
 
+// UTF16Len returns the length of s in UTF-16 code units.
 func UTF16Len(s string) int {
 	return utf16Column(s, len(s))
 }
@@ -109,6 +117,9 @@ func UTF16ToByteCol(line string, char int) int {
 	return i
 }
 
+// LineByteRange returns the byte span [start, end) of the given line in
+// content, excluding its line break. An out-of-range line yields an empty
+// span at the end of content.
 func LineByteRange(content string, line int) (start, end int) {
 	for l := 0; l < line && start < len(content); l++ {
 		_, after := nextLineBreak(content, start)
@@ -127,6 +138,8 @@ func LineByteRange(content string, line int) (start, end int) {
 	return start, end
 }
 
+// LineByteColOffset resolves a UTF-16 column position to a byte offset in
+// content. ok reports whether the line contains the position.
 func LineByteColOffset(content string, line, char int) (off, lineStart, lineEnd int, ok bool) {
 	lineStart, lineEnd = LineByteRange(content, line)
 	if lineStart >= lineEnd {

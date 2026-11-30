@@ -1,9 +1,10 @@
-package celtlint
+package celtindex
 
 import (
-	"fmt"
 	"strings"
 
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common"
 	celast "cel.dev/cel-go/common/ast"
 	celtypes "cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/parser"
@@ -11,23 +12,14 @@ import (
 	"github.com/udaltsovkdotru/celt/celtsource"
 )
 
-// localBinding describes a locally scoped variable (a cel.bind bound variable
+// LocalBinding describes a locally scoped variable (a cel.bind bound variable
 // or a comprehension iter/accu variable): its name, the byte span [start, end)
 // in which it is in scope, and — when a checked AST is available — its CEL type.
-type localBinding struct {
-	name     string
-	typeName string
-	start    int
-	end      int
-}
-
-// hover renders the binding's documentation (its declared type), or "" when the
-// type is unknown (e.g. the AST was parsed but not type-checked).
-func (lb localBinding) hover() string {
-	if lb.typeName == "" {
-		return ""
-	}
-	return markdownCode(fmt.Sprintf("var %s %s", lb.name, lb.typeName), "")
+type LocalBinding struct {
+	Name     string
+	TypeName string
+	Start    int
+	End      int
 }
 
 // localBindings returns the locally bound variables of content whose scope
@@ -38,26 +30,25 @@ func (lb localBinding) hover() string {
 // to a parse) so bindings are available even when the document does not
 // type-check; in that untyped case bindings still carry names and scopes but no
 // types.
-func (a *Analyzer) localBindings(content string, off int) []localBinding {
-	if a.env == nil {
+func (ix *Index) localBindings(content string, off int) []LocalBinding {
+	if ix.env == nil {
 		return nil
 	}
-	a.ensureBuilt()
-	ast := a.compileContent(content)
+	ast := ix.compileContent(content)
 	if ast == nil || ast.NativeRep() == nil {
 		return nil
 	}
 	native := ast.NativeRep()
 	ro := celtsource.RuneOffsets(content)
-	var out []localBinding
+	var out []LocalBinding
 	celtsource.Walk(native.Expr(), func(e celast.Expr) {
 		switch e.Kind() {
 		case celast.ComprehensionKind:
-			a.appendComprehensionBinding(&out, native, content, ro, off, e.ID(), e.AsComprehension())
+			ix.appendComprehensionBinding(&out, native, content, ro, off, e.ID(), e.AsComprehension())
 		case celast.CallKind:
 			// A parsed (unchecked) AST may leave comprehension and bind macros
 			// as unexpanded calls whose first argument is the bound name.
-			a.appendCallBinding(&out, native, content, ro, off, e.ID(), e.AsCall())
+			ix.appendCallBinding(&out, native, content, ro, off, e.ID(), e.AsCall())
 		}
 	})
 	return out
@@ -68,8 +59,8 @@ func (a *Analyzer) localBindings(content string, off int) []localBinding {
 // iter placeholder), so only the accumulator is recorded, typed from the value
 // expression; for iteration comprehensions the iter/second-iter variables are
 // recorded, typed from the iterated collection's element type.
-func (a *Analyzer) appendComprehensionBinding(
-	out *[]localBinding, native *celast.AST, content string, ro []int,
+func (ix *Index) appendComprehensionBinding(
+	out *[]LocalBinding, native *celast.AST, content string, ro []int,
 	off int, id int64, c celast.ComprehensionExpr,
 ) {
 	start, end := bindScopeSpan(native.SourceInfo(), content, ro, id)
@@ -84,7 +75,7 @@ func (a *Analyzer) appendComprehensionBinding(
 			// The parser expands bind to a comprehension even in an unchecked
 			// AST, so recover the type from the value expression when the
 			// document does not type-check.
-			typ = a.bindingValueType(c.AccuInit())
+			typ = ix.bindingValueType(c.AccuInit())
 		}
 		appendBinding(out, c.AccuVar(), typ, off, start, end)
 		return
@@ -102,7 +93,7 @@ func (a *Analyzer) appendComprehensionBinding(
 // appendCallBinding records the variable bound by an unexpanded comprehension
 // or bind macro call (its first argument). A bind's bound variable is typed
 // from its value argument.
-func (a *Analyzer) appendCallBinding(out *[]localBinding, native *celast.AST, content string, ro []int, off int, id int64, c celast.CallExpr) {
+func (ix *Index) appendCallBinding(out *[]LocalBinding, native *celast.AST, content string, ro []int, off int, id int64, c celast.CallExpr) {
 	fn := c.FunctionName()
 	isBind := isBindCall(fn)
 	if !isBind && !isComprehensionMacroNameQualified(fn) {
@@ -118,43 +109,85 @@ func (a *Analyzer) appendCallBinding(out *[]localBinding, native *celast.AST, co
 	}
 	typ := ""
 	if isBind && len(args) > 1 {
-		typ = a.bindingValueType(args[1])
+		typ = ix.bindingValueType(args[1])
 	}
 	appendBinding(out, args[0].AsIdent(), typ, off, start, end)
 }
 
 // appendBinding appends a binding when its name is non-empty and (when a cursor
 // offset is given) its scope covers that offset.
-func appendBinding(out *[]localBinding, name, typ string, off, start, end int) {
+func appendBinding(out *[]LocalBinding, name, typ string, off, start, end int) {
 	if name == "" || (off >= 0 && (start > off || off >= end)) {
 		return
 	}
-	*out = append(*out, localBinding{name: name, typeName: typ, start: start, end: end})
+	*out = append(*out, LocalBinding{Name: name, TypeName: typ, Start: start, End: end})
+}
+
+// LocalBindingNamed returns the in-scope local binding named name at byte
+// offset off, if any.
+func (ix *Index) LocalBindingNamed(content string, off int, name string) (LocalBinding, bool) {
+	for _, lb := range ix.localBindings(content, off) {
+		if lb.Name == name {
+			return lb, true
+		}
+	}
+	return LocalBinding{}, false
+}
+
+// ResolveReceiverTypeAt resolves the CEL type name of a receiver expression that
+// ends at the member-select dot offset dot, taking locally bound variables
+// (cel.bind variables and comprehension iter/accu) into account in addition to
+// the global variable index and a standalone compile. A receiver rooted at an
+// in-scope local (e.g. `v` or `v.child`) is typed from that binding.
+func (ix *Index) ResolveReceiverTypeAt(content string, dot int, recv string) string {
+	if t := ix.ResolveReceiverType(recv); t != "" {
+		return t
+	}
+	parts := strings.Split(recv, ".")
+	lb, ok := ix.LocalBindingNamed(content, dot, parts[0])
+	if !ok || lb.TypeName == "" {
+		return ""
+	}
+	if len(parts) == 1 {
+		return lb.TypeName
+	}
+	return ix.ChainTypeName(lb.TypeName, parts[1:])
 }
 
 // bindingValueType resolves the CEL type of a cel.bind value expression from an
 // unchecked AST, so a bound variable is still typed when the surrounding
 // document does not type-check (as is typical at a completion point).
-func (a *Analyzer) bindingValueType(e celast.Expr) string {
-	if a.index == nil || e == nil {
+func (ix *Index) bindingValueType(e celast.Expr) string {
+	if e == nil {
 		return ""
 	}
 	s, err := parser.Unparse(e, macroFreeInfo())
 	if err != nil || s == "" {
 		return ""
 	}
-	return a.resolveReceiverType(s)
+	return ix.ResolveReceiverType(s)
 }
 
-// localBindingNamed returns the in-scope local binding named name at byte
-// offset off, if any.
-func (a *Analyzer) localBindingNamed(content string, off int, name string) (localBinding, bool) {
-	for _, lb := range a.localBindings(content, off) {
-		if lb.name == name {
-			return lb, true
-		}
+// compileContent compiles content, falling back to a parsed (unchecked) AST when
+// compilation fails but parsing succeeds, so comprehension-scope tracking still
+// works for syntactically-valid-but-untyped expressions.
+func (ix *Index) compileContent(content string) *cel.Ast {
+	if ix.env == nil {
+		return nil
 	}
-	return localBinding{}, false
+	if checked, iss := ix.env.Compile(content); iss == nil || iss.Err() == nil {
+		return checked
+	}
+	if parsed, perr := ix.env.Parse(content); parsed != nil && (perr == nil || perr.Err() == nil) {
+		return parsed
+	}
+	return nil
+}
+
+// macroFreeInfo returns an empty source-info used to unparse an expression that
+// references no source text.
+func macroFreeInfo() *celast.SourceInfo {
+	return celast.NewSourceInfo(common.NewStringSource("", ""))
 }
 
 // bindScopeSpan returns the byte span [start, end) over which a comprehension
@@ -170,6 +203,31 @@ func bindScopeSpan(info *celast.SourceInfo, content string, ro []int, id int64) 
 		return -1, -1
 	}
 	return start, macroScopeEndAt(content, start)
+}
+
+// macroScopeEndAt returns the byte index just past the `)` balancing the `(` at
+// open, skipping strings and comments.
+func macroScopeEndAt(content string, open int) int {
+	depth := 0
+	for i := open; i < len(content); i++ {
+		switch {
+		case content[i] == '\'' || content[i] == '"':
+			i = celtsource.SkipString(content, i) - 1
+		case content[i] == '/' && i+1 < len(content) && content[i+1] == '/':
+			for i < len(content) && content[i] != '\n' {
+				i++
+			}
+			i--
+		case content[i] == '(':
+			depth++
+		case content[i] == ')':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(content)
 }
 
 // isBindCall reports whether an unexpanded call is cel.bind (ext.Bindings).
@@ -209,7 +267,7 @@ func checkedTypeName(native *celast.AST, e celast.Expr) string {
 	if t == nil {
 		return ""
 	}
-	return celTypeName(t)
+	return TypeName(t)
 }
 
 // elemTypeName returns the element type name of a list-typed expression e, or
@@ -222,5 +280,5 @@ func elemTypeName(native *celast.AST, e celast.Expr) string {
 	if t == nil || t.Kind() != celtypes.ListKind || len(t.Parameters()) == 0 {
 		return ""
 	}
-	return celTypeName(t.Parameters()[0])
+	return TypeName(t.Parameters()[0])
 }

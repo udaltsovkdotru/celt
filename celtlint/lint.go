@@ -1,7 +1,6 @@
 package celtlint
 
 import (
-	"strings"
 	"sync"
 
 	"cel.dev/cel-go/cel"
@@ -11,7 +10,6 @@ import (
 	"github.com/udaltsovkdotru/celt/celtfmt"
 	"github.com/udaltsovkdotru/celt/celtindex"
 	"github.com/udaltsovkdotru/celt/celtplugin"
-	"github.com/udaltsovkdotru/celt/celtsource"
 )
 
 // RuleParams is the configuration of a lint rule: its severity level and any
@@ -55,6 +53,9 @@ type Configurable interface {
 	celtplugin.Configurable
 }
 
+// Context carries the state a rule's Check method works against: the
+// environment, source, the compiled (checked) AST and its issues, the
+// environment index, and the findings reported so far.
 type Context struct {
 	Env      *cel.Env
 	Source   common.Source
@@ -64,12 +65,15 @@ type Context struct {
 	Findings []Finding
 }
 
+// CompileFailed reports whether compilation produced errors.
 func (c *Context) CompileFailed() bool {
 	return c.Err != nil && len(c.Err.Errors()) > 0
 }
 
+// Report appends a single finding.
 func (c *Context) Report(f *Finding) { c.Findings = append(c.Findings, *f) }
 
+// ReportAll appends a set of findings.
 func (c *Context) ReportAll(fs []Finding) { c.Findings = append(c.Findings, fs...) }
 
 type Option func(*Config)
@@ -106,7 +110,6 @@ type Analyzer struct {
 	trackEnv  *cel.Env
 	fdset     *descriptorpb.FileDescriptorSet
 	index     *celtindex.Index
-	docs      *HoverDocs
 	provider  ConfigProvider
 	rules     []Rule
 	fmtCfg    celtfmt.Config
@@ -147,7 +150,6 @@ func New(env *cel.Env, opts ...Option) (*Analyzer, error) {
 func (a *Analyzer) ensureBuilt() {
 	a.buildOnce.Do(func() {
 		a.index = celtindex.Build(a.env, a.fdset)
-		a.docs = LoadHoverDocs(a.fdset, a.env)
 	})
 }
 
@@ -168,10 +170,12 @@ func (a *Analyzer) effectiveConfig(r Rule) RuleParams {
 	return cfg
 }
 
+// Analyze lints the content at path and returns its findings.
 func (a *Analyzer) Analyze(path, content string) []Finding {
 	return a.AnalyzeSource(common.NewStringSource(content, path))
 }
 
+// AnalyzeSource lints a source and returns its findings.
 func (a *Analyzer) AnalyzeSource(src common.Source) []Finding {
 	a.ensureBuilt()
 	ctx := &Context{
@@ -227,174 +231,32 @@ func (a *Analyzer) CompileErrors(content string) []string {
 	return out
 }
 
-func (a *Analyzer) Hover(content string, line, char int) string {
+// Env returns the environment the analyzer was built with.
+func (a *Analyzer) Env() *cel.Env { return a.env }
+
+// TrackEnv returns the environment derived for macro-call tracking, or the base
+// environment when tracking could not be enabled.
+func (a *Analyzer) TrackEnv() *cel.Env {
+	if a.trackEnv != nil {
+		return a.trackEnv
+	}
+	return a.env
+}
+
+// Index returns the environment's structural + documentation index, building it
+// on first use.
+func (a *Analyzer) Index() *celtindex.Index {
 	a.ensureBuilt()
-	if a.docs == nil || a.index == nil {
-		return ""
-	}
-	off, lineStart, _, ok := celtsource.LineByteColOffset(content, line, char)
-	if !ok {
-		return ""
-	}
-	name, ok := IdentifierAt(content, line, char)
-	if !ok {
-		return ""
-	}
-	if a.isMacro(name) {
-		if mc, ok := a.macroCallAtCursor(content, line, char); ok {
-			return renderMacroCallHover(mc, a.docs.macros[name], a.fmtCfg)
-		}
-	}
-	// The token must be a genuine identifier reference: text inside a string
-	// literal is not one, and a locally bound variable (cel.bind variable or
-	// comprehension iter/accu, which shadows any same-named global) surfaces its
-	// own type rather than the global's documentation.
-	if insideString(content, off) {
-		return ""
-	}
-	if lb, ok := a.localBindingNamed(content, off, name); ok {
-		return lb.hover()
-	}
-	// Field hover is resolved by the receiver's type so fields sharing a bare
-	// name across messages (Person.name vs Company.name) don't collide, and
-	// indexed/complex receivers (`[person][0]`) resolve to the element type.
-	if dot := receiverDotAt(content, lineStart, off); dot >= 0 {
-		if recv, ok := receiverTextBefore(content, lineStart, dot); ok {
-			if t := a.resolveReceiverTypeAt(content, dot, recv); t != "" {
-				if d, ok := a.docs.fieldFor(t, name); ok {
-					return renderHover(d)
-				}
-			}
-		}
-	}
-	return a.docs.Lookup(name, a.receiverElemAt(content, line, char))
+	return a.index
 }
 
-// insideString reports whether byte offset off lies inside a string literal.
-func insideString(content string, off int) bool {
-	i := 0
-	for i < off && i < len(content) {
-		c := content[i]
-		if c == '"' || c == '\'' {
-			next := celtsource.SkipString(content, i)
-			if off < next {
-				return true
-			}
-			i = next
-			continue
-		}
-		i++
-	}
-	return false
-}
+// FormatConfig returns the celtfmt configuration used to render hover.
+func (a *Analyzer) FormatConfig() celtfmt.Config { return a.fmtCfg }
 
-// resolveReceiverTypeAt resolves the CEL type name of a receiver expression that
-// ends at the member-select dot offset dot, taking locally bound variables
-// (cel.bind variables and comprehension iter/accu) into account in addition to
-// the global variable index and a standalone compile. A receiver rooted at an
-// in-scope local (e.g. `v` or `v.child`) is typed from that binding.
-func (a *Analyzer) resolveReceiverTypeAt(content string, dot int, recv string) string {
-	if t := a.resolveReceiverType(recv); t != "" {
-		return t
-	}
-	parts := strings.Split(recv, ".")
-	lb, ok := a.localBindingNamed(content, dot, parts[0])
-	if !ok || lb.typeName == "" {
-		return ""
-	}
-	if len(parts) == 1 {
-		return lb.typeName
-	}
-	return a.index.ChainTypeName(lb.typeName, parts[1:])
-}
-
-// compileContent compiles content, falling back to a parsed (unchecked) AST when
-// compilation fails but parsing succeeds, so comprehension-scope tracking still
-// works for syntactically-valid-but-untyped expressions.
-func (a *Analyzer) compileContent(content string) *cel.Ast {
-	if checked, iss := a.env.Compile(content); iss == nil || iss.Err() == nil {
-		return checked
-	}
-	if parsed, perr := a.env.Parse(content); parsed != nil && (perr == nil || perr.Err() == nil) {
-		return parsed
-	}
-	return nil
-}
-
-// macroScopeEndAt returns the byte index just past the `)` balancing the `(` at
-// open, skipping strings and comments.
-func macroScopeEndAt(content string, open int) int {
-	depth := 0
-	for i := open; i < len(content); i++ {
-		switch {
-		case content[i] == '\'' || content[i] == '"':
-			i = celtsource.SkipString(content, i) - 1
-		case content[i] == '/' && i+1 < len(content) && content[i+1] == '/':
-			for i < len(content) && content[i] != '\n' {
-				i++
-			}
-			i--
-		case content[i] == '(':
-			depth++
-		case content[i] == ')':
-			depth--
-			if depth == 0 {
-				return i + 1
-			}
-		}
-	}
-	return len(content)
-}
-
-// isMacro reports whether name is registered as a macro in the env.
-func (a *Analyzer) isMacro(name string) bool {
-	for _, m := range a.env.Macros() {
-		if m.Function() == name {
-			return true
-		}
-	}
-	return false
-}
-
-// macroCallAtCursor compiles content and resolves the macro invocation whose
-// source range contains the cursor, if any. The compile uses the tracking env
-// (which records macro calls) so the expansion is recoverable; the caller's
-// original env is used for all other analysis.
-func (a *Analyzer) macroCallAtCursor(content string, line, char int) (*MacroCall, bool) {
-	off, _, _, ok := celtsource.LineByteColOffset(content, line, char)
-	if !ok {
-		return nil, false
-	}
-	env := a.trackEnv
-	if env == nil {
-		env = a.env
-	}
-	ast, iss := env.Compile(content)
-	if iss != nil && iss.Err() != nil {
-		return nil, false
-	}
-	return MacroCallAt(ast.NativeRep(), celtsource.RuneOffsets(content), content, env, off)
-}
-
-func (a *Analyzer) receiverElemAt(content string, line, char int) string {
-	off, lineStart, _, ok := celtsource.LineByteColOffset(content, line, char)
-	if !ok {
-		return ""
-	}
-	i := off
-	for i > lineStart && celtsource.IsIdentByte(content[i-1]) {
-		i--
-	}
-	if i < lineStart+1 || content[i-1] != '.' {
-		return ""
-	}
-	j := i - 2
-	for j >= lineStart && celtsource.IsIdentByte(content[j]) {
-		j--
-	}
-	field := content[j+1 : i-1]
-	if field == "" {
-		return ""
-	}
-	return a.index.ReceiverElem(field)
+// Completion returns the candidate index items at line/char in content. The
+// completion engine (and the locally bound comprehension/cel.bind variables it
+// now resolves) lives entirely in the index package; the linter simply forwards.
+func (a *Analyzer) Completion(content string, line, char int) []celtindex.CompletionItem {
+	a.ensureBuilt()
+	return a.index.Completion(content, line, char)
 }

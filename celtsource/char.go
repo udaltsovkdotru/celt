@@ -1,21 +1,30 @@
 package celtsource
 
+// IsSpace reports whether b is CEL whitespace.
 func IsSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+// IsIdentByte reports whether b may appear within an identifier.
 func IsIdentByte(b byte) bool {
 	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
+// IsIdentStart reports whether b may begin an identifier.
 func IsIdentStart(b byte) bool {
 	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+// IsIdentChar reports whether b may continue an identifier, including the
+// selector dot, so it accepts a full field path such as `a.b`.
 func IsIdentChar(b byte) bool {
 	return b == '.' || IsIdentByte(b)
 }
 
+// SkipString advances past the string literal whose opening quote is at byte
+// index i in content and returns the index just past its closing quote. It
+// handles raw (r/R) and triple-quoted strings as well as ordinary quoted and
+// escaped literals.
 func SkipString(content string, i int) int {
 	quote := content[i]
 	// In a raw string (r/R prefix) a backslash is literal, not an escape, so it

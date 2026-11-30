@@ -23,9 +23,8 @@ import (
 	configenv "github.com/udaltsovkdotru/celt/pkg/config"
 )
 
-// configFileName is one of the config files celt looks for, walking up from
-// the current directory. Supported: .celt.yaml, .celt.yml, celt.yaml,
-// celt.yml.
+// configFileNames lists the config file names celt looks for while walking up
+// from the current directory.
 var configFileNames = []string{".celt.yaml", ".celt.yml", "celt.yaml", "celt.yml"}
 
 // severity names accepted in the lint section.
@@ -426,12 +425,11 @@ func formatOneFile(f string, mode formatMode) (wasDirty bool, err error) {
 		fmt.Fprintln(os.Stderr, "format: -: --write requires a file, not stdin")
 		return false, errors.New("stdin write not supported")
 	}
-	// Resolve the format config from the target file's project, not the
-	// launch directory, so an absolute path formatted from a parent uses
-	// the same style as when launched from the project. Stdin uses the
-	// working directory. The applicable config's validation errors must
-	// surface before any file is written and before stdin is read, so an
-	// invalid config is reported without blocking on an open stdin pipe.
+	// Resolve the config from the target file's project (not the launch
+	// directory) so an absolute path formatted from a parent uses the same
+	// style as the project. Stdin uses the working directory. Validate the
+	// config before writing any file or reading stdin so an invalid config is
+	// reported without blocking on an open stdin pipe.
 	fileCfg, ferr := loadConfig(filepath.Dir(f))
 	if ferr != nil {
 		fmt.Fprintf(os.Stderr, "format: %s: %v\n", f, ferr)

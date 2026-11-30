@@ -284,9 +284,9 @@ func TestMacroExpansionRendered(t *testing.T) {
 	}
 }
 
-// TestMacroHas verifies the built-in has() macro is resolved: it is tracked and
-// reported as bool, with no expansion text (a presence test has no textual form
-// other than has(...), so echoing it would be redundant).
+// TestMacroHas verifies the built-in has() macro is tracked and reported as
+// bool, with no expansion text (a presence test has no textual form other than
+// has(...), so echoing it would be redundant).
 func TestMacroHas(t *testing.T) {
 	env, err := cel.NewEnv(cel.EnableMacroCallTracking())
 	if err != nil {

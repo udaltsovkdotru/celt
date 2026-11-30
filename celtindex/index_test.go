@@ -4,6 +4,9 @@ import (
 	"testing"
 
 	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common"
+	celast "cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/parser"
 	"google.golang.org/protobuf/proto"
 	descriptorpb "google.golang.org/protobuf/types/descriptorpb"
 
@@ -121,8 +124,8 @@ func TestSpellBuildIndexesEnumIndex(t *testing.T) {
 }
 
 // TestSpellBuildIndexesCandidates verifies the index records every kind
-// of name: variables, functions, macros, constants, fields, enum types and
-// enum values.
+// of name: variables, functions, constants, fields, enum types and enum
+// values.
 func TestSpellBuildIndexesCandidates(t *testing.T) {
 	env := spelTestEnv(t)
 	ix := spelBuild(t, env, spelTestFDSet())
@@ -233,7 +236,7 @@ func TestSpellNearestUnknown(t *testing.T) {
 }
 
 // TestSpellNearestQualified verifies the namespace prefix of a dotted token is
-// preserved in the replacement, only the base segment is matched.
+// preserved in the replacement while only the base segment is matched.
 func TestSpellNearestQualified(t *testing.T) {
 	env := spelTestEnv(t)
 	ix := spelBuild(t, env, spelTestFDSet())
@@ -505,6 +508,85 @@ func TestIndexElementSpecificListMemberFn(t *testing.T) {
 	if !slicesContainsName(cands, "total") {
 		t.Errorf("FnCands(items) missing total, got %v", candNames(cands))
 	}
+}
+
+// TestMemberFunctionRepeatedFieldReceiver verifies a list-receiver member
+// function is recognized on a repeated message field receiver (bag.items.fn()),
+// and not on a scalar field of the same message type, which is not a list.
+func TestMemberFunctionRepeatedFieldReceiver(t *testing.T) {
+	fdset := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:    proto.String("m.proto"),
+				Package: proto.String("test.pkg"),
+				Syntax:  proto.String("proto3"),
+				MessageType: []*descriptorpb.DescriptorProto{
+					{
+						Name: proto.String("Bag"),
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("items"), Number: proto.Int32(1),
+								Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+								Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+								TypeName: proto.String(".test.pkg.Thing")},
+							{Name: proto.String("single"), Number: proto.Int32(2),
+								Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+								TypeName: proto.String(".test.pkg.Thing")},
+						},
+					},
+					{
+						Name: proto.String("Thing"),
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("weight"), Number: proto.Int32(1),
+								Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:  descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum()},
+						},
+					},
+				},
+			},
+		},
+	}
+	env, err := cel.NewEnv(
+		cel.TypeDescs(fdset),
+		cel.Variable("bag", cel.ObjectType("test.pkg.Bag")),
+		cel.Function("total",
+			cel.MemberOverload("total_items",
+				[]*cel.Type{cel.ListType(cel.ObjectType("test.pkg.Thing"))}, cel.IntType)),
+		cel.Macros(cel.ReceiverMacro("each_is", 1, receiverMacroNoop)),
+	)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+	ix := celtindex.Build(env, fdset)
+	if !ix.MemberFunction("bag.items", "total") {
+		t.Error("MemberFunction(bag.items, total) = false, want true (list-receiver fn on repeated field)")
+	}
+	if ix.MemberFunction("bag.single", "total") {
+		t.Error("MemberFunction(bag.single, total) = true, want false (scalar field is not a list)")
+	}
+	// A receiver-style macro is a valid member call on a repeated-field receiver
+	// (mirroring FnCands, which offers receiver macros on list fields), but not
+	// on a scalar field of the same message type.
+	if !ix.MemberFunction("bag.items", "each_is") {
+		t.Error("MemberFunction(bag.items, each_is) = false, want true (receiver-style macro on repeated field)")
+	}
+	if ix.MemberFunction("bag.single", "each_is") {
+		t.Error("MemberFunction(bag.single, each_is) = true, want false (scalar field is not a list)")
+	}
+	// An unknown member-function name must resolve to false without panicking:
+	// the misspell linter calls MemberFunction for arbitrary candidate names.
+	if ix.MemberFunction("bag.items", "does_not_exist") {
+		t.Error("MemberFunction(bag.items, does_not_exist) = true, want false")
+	}
+}
+
+// receiverMacroNoop expands a each_is receiver call to an unchanged each_is
+// call so the macro is registered without rewriting the source.
+func receiverMacroNoop(eh parser.ExprHelper, target celast.Expr, _ []celast.Expr) (celast.Expr, *common.Error) {
+	if target == nil {
+		return eh.NewCall("each_is"), nil
+	}
+	return eh.NewCall("each_is", target), nil
 }
 
 func slicesContainsName(cands []celtindex.Candidate, name string) bool {

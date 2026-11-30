@@ -6,7 +6,10 @@ import (
 	"testing"
 
 	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common"
+	celast "cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/ext"
+	"cel.dev/cel-go/parser"
 	"google.golang.org/protobuf/proto"
 	descriptorpb "google.golang.org/protobuf/types/descriptorpb"
 
@@ -443,5 +446,66 @@ func TestMsDropRedundantKeepsMacroTypoWithoutNearMacro(t *testing.T) {
 	out := DropRedundantCompileErrors([]celtlint.Finding{compile}, "", idx, map[string]bool{"zzzz": true})
 	if len(out) != 1 {
 		t.Fatalf("DropRedundant = %d findings, want 1 (kept)", len(out))
+	}
+}
+
+// msNoopRecvMacro expands a receiver macro call to its receiver unchanged, so
+// the macro is registered without rewriting the source (the identity expansion
+// keeps the enclosing expression compilable for the linter end-to-end test).
+func msNoopRecvMacro(_ parser.ExprHelper, target celast.Expr, _ []celast.Expr) (celast.Expr, *common.Error) {
+	return target, nil
+}
+
+// TestMsReceiverMacroOnRepeatedField verifies a receiver-style macro invoked on
+// a repeated message field is not reported as an unknown field.
+func TestMsReceiverMacroOnRepeatedField(t *testing.T) {
+	fdset := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:    proto.String("ms.proto"),
+				Package: proto.String("ms.pkg"),
+				Syntax:  proto.String("proto3"),
+				MessageType: []*descriptorpb.DescriptorProto{
+					{
+						Name: proto.String("Bag"),
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("items"), Number: proto.Int32(1),
+								Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+								Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+								TypeName: proto.String(".ms.pkg.Thing")},
+						},
+					},
+					{
+						Name: proto.String("Thing"),
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("name"), Number: proto.Int32(1),
+								Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:  descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+						},
+					},
+				},
+			},
+		},
+	}
+	env, err := cel.NewEnv(
+		cel.TypeDescs(fdset),
+		cel.Variable("bag", cel.ObjectType("ms.pkg.Bag")),
+		cel.Macros(cel.ReceiverMacro("each_is", 1, msNoopRecvMacro)),
+	)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+	a, err := celtlint.New(env,
+		celtlint.WithRules(Misspell{RuleMeta: celtlint.RuleMeta{
+			Name:     rlRuleMisspell,
+			Defaults: celtlint.RuleParams{Level: celtlint.LevelError},
+		}}),
+		celtlint.WithDescriptor(fdset),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if fs := a.Analyze("x.cel", `bag.items.each_is("x")`); len(fs) != 0 {
+		t.Errorf("receiver-style macro on repeated field flagged: %+v", fs)
 	}
 }

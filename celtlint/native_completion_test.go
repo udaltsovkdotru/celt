@@ -7,6 +7,8 @@ import (
 
 	"cel.dev/cel-go/cel"
 	celtypes "cel.dev/cel-go/common/types"
+
+	"github.com/udaltsovkdotru/celt/celtindex"
 )
 
 func TestCompletionIncludesBothNativeSiblingsOfSameType(t *testing.T) {
@@ -33,7 +35,7 @@ func TestCompletionIncludesBothNativeSiblingsOfSameType(t *testing.T) {
 			t.Fatalf("invalid receiver fixture %q: %v", src, issues.Err())
 		}
 		items := a.Completion(src, 0, len(src))
-		if !slices.ContainsFunc(items, func(it CompletionItem) bool { return it.Label == "Name" && it.Kind == CompletionKindField }) {
+		if !slices.ContainsFunc(items, func(it celtindex.CompletionItem) bool { return it.Label == "Name" && it.Kind == celtindex.KindField }) {
 			t.Errorf("completion for %q is missing the Name field: %+v", src, items)
 		}
 	}
@@ -63,7 +65,7 @@ func TestCompletionUsesNativeReceiverType(t *testing.T) {
 			}
 			items := a.Completion(src, 0, len(src))
 			for _, field := range []string{"Name", "Nickname"} {
-				if !slices.ContainsFunc(items, func(it CompletionItem) bool { return it.Label == field && it.Kind == CompletionKindField }) {
+				if !slices.ContainsFunc(items, func(it celtindex.CompletionItem) bool { return it.Label == field && it.Kind == celtindex.KindField }) {
 					t.Errorf("completion missing native field %q: %+v", field, items)
 				}
 			}

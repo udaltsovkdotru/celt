@@ -52,8 +52,8 @@ func TestFDFixRangeExplicit(t *testing.T) {
 }
 
 func TestFDFixRangePartial(t *testing.T) {
-	// A non-zero FixEnd alone is enough to opt into the fix range, per the
-	// contract (either of the fix positions being set selects the fix span).
+	// A non-zero FixEnd alone opts into the fix range: either fix position
+	// being set selects the fix span.
 	f := Finding{Start: Position{Line: 0, Char: 1}, End: Position{Line: 0, Char: 2},
 		FixEnd: Position{Line: 0, Char: 9}}
 	start, end := f.FixRange()

@@ -1,4 +1,4 @@
-package celtlint
+package celtindex
 
 import (
 	"strings"
@@ -7,6 +7,7 @@ import (
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common"
 	celast "cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/ext"
 	"cel.dev/cel-go/parser"
 	"google.golang.org/protobuf/proto"
 	descriptorpb "google.golang.org/protobuf/types/descriptorpb"
@@ -33,9 +34,9 @@ const (
 	cpConstTrue  = "true"
 )
 
-// cpNoopMacro expands a matches_any call to an unchanged matches_any call so
-// the macro is registered without rewriting source, mirroring how the config
-// package registers signature-only macros.
+// cpNoopMacro leaves a matches_any call unchanged so the macro is registered
+// without rewriting source, mirroring how the config package registers
+// signature-only macros.
 var cpNoopMacro = func(eh parser.ExprHelper, _ celast.Expr, args []celast.Expr) (celast.Expr, *common.Error) {
 	if len(args) == 0 {
 		return eh.NewCall(cpMacroName), nil
@@ -100,30 +101,21 @@ func cpTestFDSet() *descriptorpb.FileDescriptorSet {
 						},
 					},
 				},
-				SourceCodeInfo: &descriptorpb.SourceCodeInfo{
-					Location: []*descriptorpb.SourceCodeInfo_Location{
-						{Path: []int32{4, 0, 2, 2}, LeadingComments: proto.String("person name field")},
-					},
-				},
 			},
 		},
 	}
 }
 
-// cpAnalyzer builds an Analyzer over the completion env and descriptor set.
-func cpAnalyzer(t *testing.T) *Analyzer {
+// cpIndex builds an index over the completion env and descriptor set.
+func cpIndex(t *testing.T) *Index {
 	t.Helper()
-	an, err := New(cpCompletionEnv(t), WithDescriptor(cpTestFDSet()))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	return an
+	return Build(cpCompletionEnv(t), cpTestFDSet())
 }
 
 // cpWant is a label/kind pair asserted against a set of completion items.
 type cpWant struct {
 	label string
-	kind  string
+	kind  Kind
 }
 
 // cpFindItem returns the completion item with the given label, if present.
@@ -136,46 +128,11 @@ func cpFindItem(items []CompletionItem, label string) (CompletionItem, bool) {
 	return CompletionItem{}, false
 }
 
-func TestCompletionSnippetMatchesReceiverOverload(t *testing.T) {
-	fdset := cpTestFDSet()
-	file := fdset.File[0]
-	file.SourceCodeInfo = nil
-	widget := file.MessageType[0]
-	widget.Field = append(widget.Field, &descriptorpb.FieldDescriptorProto{
-		Name: proto.String("numbers"), Number: proto.Int32(5),
-		Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
-	})
-	env, err := cel.NewEnv(cel.TypeDescs(fdset), cel.Variable("w", cel.ObjectType("test.pkg.Widget")),
-		cel.Function("pick",
-			cel.MemberOverload("pick_strings", []*cel.Type{cel.ListType(cel.StringType)}, cel.StringType),
-			cel.MemberOverload("pick_numbers", []*cel.Type{cel.ListType(cel.IntType), cel.IntType}, cel.IntType),
-		),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a, err := New(env, WithDescriptor(fdset))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		receiver string
-		snippet  bool
-	}{{receiver: "w.tags"}, {receiver: "w.numbers", snippet: true}} {
-		src := tc.receiver + ".pi"
-		items := a.Completion(src, 0, len(src))
-		item, ok := cpFindItem(items, "pick")
-		if !ok || (item.InsertTextFormat == InsertTextFormatSnippet) != tc.snippet {
-			t.Errorf("completion for %s: %+v, want argument snippet=%v", tc.receiver, items, tc.snippet)
-		}
-	}
-}
-
 // TestCompletionTopLevel verifies top-level completion surfaces variables,
 // macros, enum types and enum values that share the typed prefix, and that a
 // too-short prefix or an empty line yields no completion.
 func TestCompletionTopLevel(t *testing.T) {
-	an := cpAnalyzer(t)
+	ix := cpIndex(t)
 
 	tests := []struct {
 		name    string
@@ -184,20 +141,20 @@ func TestCompletionTopLevel(t *testing.T) {
 		char    int
 		want    []cpWant
 	}{
-		{name: "variable prefix", content: "us", line: 0, char: 2, want: []cpWant{{cpUserName, CompletionKindVariable}}},
-		{name: "macro prefix", content: "ma", line: 0, char: 2, want: []cpWant{{cpMacroName, CompletionKindMacro}}},
-		{name: "enum type prefix", content: "Col", line: 0, char: 3, want: []cpWant{{cpEnumName, CompletionKindEnum}}},
-		{name: "enum value prefix", content: "GR", line: 0, char: 2, want: []cpWant{{cpEnumGreen, CompletionKindValue}}},
-		{name: "constant prefix", content: "tr", line: 0, char: 2, want: []cpWant{{cpConstTrue, CompletionKindValue}}},
-		{name: "middle of prefix", content: "user", line: 0, char: 3, want: []cpWant{{cpUserName, CompletionKindVariable}}},
-		{name: "start of prefix", content: cpUserName, line: 0, char: 2, want: []cpWant{{cpUserName, CompletionKindVariable}}},
-		{name: "end of prefix", content: cpUserName, line: 0, char: 8, want: []cpWant{{cpUserName, CompletionKindVariable}}},
+		{name: "variable prefix", content: "us", line: 0, char: 2, want: []cpWant{{cpUserName, KindVariable}}},
+		{name: "macro prefix", content: "ma", line: 0, char: 2, want: []cpWant{{cpMacroName, KindMacro}}},
+		{name: "enum type prefix", content: "Col", line: 0, char: 3, want: []cpWant{{cpEnumName, KindEnum}}},
+		{name: "enum value prefix", content: "GR", line: 0, char: 2, want: []cpWant{{cpEnumGreen, KindValue}}},
+		{name: "constant prefix", content: "tr", line: 0, char: 2, want: []cpWant{{cpConstTrue, KindValue}}},
+		{name: "middle of prefix", content: "user", line: 0, char: 3, want: []cpWant{{cpUserName, KindVariable}}},
+		{name: "start of prefix", content: cpUserName, line: 0, char: 2, want: []cpWant{{cpUserName, KindVariable}}},
+		{name: "end of prefix", content: cpUserName, line: 0, char: 8, want: []cpWant{{cpUserName, KindVariable}}},
 		{name: "single char prefix", content: "u", line: 0, char: 1, want: nil},
 		{name: "empty line", content: "", line: 0, char: 0, want: nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			items := an.Completion(tc.content, tc.line, tc.char)
+			items := ix.Completion(tc.content, tc.line, tc.char)
 			if len(tc.want) == 0 {
 				if len(items) != 0 {
 					t.Fatalf("Completion(%q,%d,%d) = %d items, want none: %v", tc.content, tc.line, tc.char, len(items), items)
@@ -222,9 +179,9 @@ func TestCompletionTopLevel(t *testing.T) {
 // offered as top-level completion items; only variables, macros, enums and
 // values are.
 func TestCompletionTopLevelExcludesFunctions(t *testing.T) {
-	an := cpAnalyzer(t)
+	ix := cpIndex(t)
 
-	items := an.Completion("pro", 0, 3)
+	items := ix.Completion("pro", 0, 3)
 	if len(items) != 0 {
 		t.Errorf("Completion(pro) = %v, want no items (functions excluded at top level)", items)
 	}
@@ -236,7 +193,7 @@ func TestCompletionTopLevelExcludesFunctions(t *testing.T) {
 // TestCompletionMemberFields verifies member completion after a dot returns
 // the object's descriptor fields, filtered by prefix.
 func TestCompletionMemberFields(t *testing.T) {
-	an := cpAnalyzer(t)
+	ix := cpIndex(t)
 
 	tests := []struct {
 		name    string
@@ -246,18 +203,18 @@ func TestCompletionMemberFields(t *testing.T) {
 		want    []cpWant
 	}{
 		{name: "all fields", content: "w.", line: 0, char: 2, want: []cpWant{
-			{cpFieldID, CompletionKindField},
-			{cpFieldColor, CompletionKindField},
-			{cpFieldName, CompletionKindField},
-			{cpFieldTags, CompletionKindField},
+			{cpFieldID, KindField},
+			{cpFieldColor, KindField},
+			{cpFieldName, KindField},
+			{cpFieldTags, KindField},
 		}},
-		{name: "field prefix", content: "w.na", line: 0, char: 4, want: []cpWant{{cpFieldName, CompletionKindField}}},
-		{name: "field exact", content: "w.id", line: 0, char: 4, want: []cpWant{{cpFieldID, CompletionKindField}}},
+		{name: "field prefix", content: "w.na", line: 0, char: 4, want: []cpWant{{cpFieldName, KindField}}},
+		{name: "field exact", content: "w.id", line: 0, char: 4, want: []cpWant{{cpFieldID, KindField}}},
 		{name: "no field match", content: "w.zz", line: 0, char: 4, want: nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			items := an.Completion(tc.content, tc.line, tc.char)
+			items := ix.Completion(tc.content, tc.line, tc.char)
 			if len(items) != len(tc.want) {
 				t.Fatalf("Completion(%q) = %d items, want %d: %v", tc.content, len(items), len(tc.want), items)
 			}
@@ -267,7 +224,7 @@ func TestCompletionMemberFields(t *testing.T) {
 					t.Errorf("Completion(%q) missing %q", tc.content, w.label)
 					continue
 				}
-				if it.Kind != CompletionKindField {
+				if it.Kind != w.kind {
 					t.Errorf("Completion(%q) %q kind = %q, want field", tc.content, w.label, it.Kind)
 				}
 			}
@@ -275,28 +232,29 @@ func TestCompletionMemberFields(t *testing.T) {
 	}
 }
 
-// TestCompletionMemberFieldDocumentation verifies a member field completion
-// carries non-empty hover documentation describing the field.
-func TestCompletionMemberFieldDocumentation(t *testing.T) {
-	an := cpAnalyzer(t)
+// TestCompletionMemberFieldCarriesSymbol verifies a member field completion
+// carries the resolved field symbol (its documentation is rendered by the LSP
+// layer, not the linter).
+func TestCompletionMemberFieldCarriesSymbol(t *testing.T) {
+	ix := cpIndex(t)
 
-	items := an.Completion("w.name", 0, 6)
+	items := ix.Completion("w.name", 0, 6)
 	it, ok := cpFindItem(items, cpFieldName)
 	if !ok {
 		t.Fatalf("Completion(w.name) missing name: %v", items)
 	}
-	if it.Documentation == "" {
-		t.Error("field completion has empty documentation")
+	if it.Symbol == nil {
+		t.Error("field completion missing its resolved field symbol")
 	}
-	if !strings.Contains(it.Documentation, cpFieldName) {
-		t.Errorf("field documentation = %q, want it to mention %q", it.Documentation, cpFieldName)
+	if _, isField := it.Symbol.(*Field); !isField {
+		t.Errorf("field completion symbol = %T, want *Field", it.Symbol)
 	}
 }
 
 // TestCompletionMemberEnum verifies member completion on an enum type name
 // returns the enum's values.
 func TestCompletionMemberEnum(t *testing.T) {
-	an := cpAnalyzer(t)
+	ix := cpIndex(t)
 
 	tests := []struct {
 		name    string
@@ -306,14 +264,14 @@ func TestCompletionMemberEnum(t *testing.T) {
 		want    []cpWant
 	}{
 		{name: "all values", content: "Color.", line: 0, char: 6, want: []cpWant{
-			{cpEnumRed, CompletionKindValue},
-			{cpEnumGreen, CompletionKindValue},
+			{cpEnumRed, KindValue},
+			{cpEnumGreen, KindValue},
 		}},
-		{name: "value prefix", content: "Color.R", line: 0, char: 7, want: []cpWant{{cpEnumRed, CompletionKindValue}}},
+		{name: "value prefix", content: "Color.R", line: 0, char: 7, want: []cpWant{{cpEnumRed, KindValue}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			items := an.Completion(tc.content, tc.line, tc.char)
+			items := ix.Completion(tc.content, tc.line, tc.char)
 			if len(items) != len(tc.want) {
 				t.Fatalf("Completion(%q) = %d items, want %d: %v", tc.content, len(items), len(tc.want), items)
 			}
@@ -323,7 +281,7 @@ func TestCompletionMemberEnum(t *testing.T) {
 					t.Errorf("Completion(%q) missing %q", tc.content, w.label)
 					continue
 				}
-				if it.Kind != CompletionKindValue {
+				if it.Kind != w.kind {
 					t.Errorf("Completion(%q) %q kind = %q, want value", tc.content, w.label, it.Kind)
 				}
 			}
@@ -332,42 +290,34 @@ func TestCompletionMemberEnum(t *testing.T) {
 }
 
 // TestCompletionMemberFunction verifies member completion on list and string
-// receivers returns member functions, rendering argument-taking functions as
-// snippets and argument-less functions as plain call text.
+// receivers returns member functions carrying their resolved function symbol.
+// (Insert text and documentation are rendered by the LSP layer.)
 func TestCompletionMemberFunction(t *testing.T) {
-	an := cpAnalyzer(t)
+	ix := cpIndex(t)
 
 	tests := []struct {
-		name       string
-		content    string
-		line       int
-		char       int
-		wantLabel  string
-		wantInsert string
-		wantFormat int
+		name      string
+		content   string
+		line      int
+		char      int
+		wantLabel string
 	}{
-		{name: "member with args", content: "w.tags.jo", line: 0, char: 9, wantLabel: cpMemberFn, wantInsert: "joinAll($0)", wantFormat: InsertTextFormatSnippet},
-		{name: "string member with args", content: "w.name.we", line: 0, char: 9, wantLabel: cpStrFn, wantInsert: "weirdStr($0)", wantFormat: InsertTextFormatSnippet},
-		{name: "member without args", content: "w.tags.lis", line: 0, char: 9, wantLabel: cpNoArgFn, wantInsert: "listSize()", wantFormat: 0},
+		{name: "member with args", content: "w.tags.jo", line: 0, char: 9, wantLabel: cpMemberFn},
+		{name: "string member with args", content: "w.name.we", line: 0, char: 9, wantLabel: cpStrFn},
+		{name: "member without args", content: "w.tags.lis", line: 0, char: 9, wantLabel: cpNoArgFn},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			items := an.Completion(tc.content, tc.line, tc.char)
+			items := ix.Completion(tc.content, tc.line, tc.char)
 			it, ok := cpFindItem(items, tc.wantLabel)
 			if !ok {
 				t.Fatalf("Completion(%q) missing %q: %v", tc.content, tc.wantLabel, items)
 			}
-			if it.Kind != CompletionKindFunction {
+			if it.Kind != KindFunction {
 				t.Errorf("Completion(%q) %q kind = %q, want function", tc.content, tc.wantLabel, it.Kind)
 			}
-			if it.InsertText != tc.wantInsert {
-				t.Errorf("Completion(%q) %q InsertText = %q, want %q", tc.content, tc.wantLabel, it.InsertText, tc.wantInsert)
-			}
-			if it.InsertTextFormat != tc.wantFormat {
-				t.Errorf("Completion(%q) %q InsertTextFormat = %d, want %d", tc.content, tc.wantLabel, it.InsertTextFormat, tc.wantFormat)
-			}
-			if it.Documentation == "" {
-				t.Errorf("Completion(%q) %q has empty documentation", tc.content, tc.wantLabel)
+			if it.Symbol == nil {
+				t.Errorf("Completion(%q) %q missing its resolved function symbol", tc.content, tc.wantLabel)
 			}
 		})
 	}
@@ -377,12 +327,54 @@ func TestCompletionMemberFunction(t *testing.T) {
 // for an unknown receiver and for a receiver whose type has no member mapping
 // (a plain string variable is not indexed for member functions).
 func TestCompletionMemberNoCandidates(t *testing.T) {
-	an := cpAnalyzer(t)
+	ix := cpIndex(t)
 
-	if items := an.Completion("xyz.", 0, 4); len(items) != 0 {
+	if items := ix.Completion("xyz.", 0, 4); len(items) != 0 {
 		t.Errorf("Completion(xyz.) = %v, want none for unknown receiver", items)
 	}
-	if items := an.Completion(cpUserName+".", 0, len(cpUserName)+1); len(items) != 0 {
+	if items := ix.Completion(cpUserName+".", 0, len(cpUserName)+1); len(items) != 0 {
 		t.Errorf("Completion(userName.) = %v, want none (string variable not member-indexed)", items)
+	}
+}
+
+// bindIndex builds an index over ext.Bindings (cel.bind) plus the completion
+// descriptor set (a Widget message) and the two completion variables, so a
+// locally bound variable's type and members can be resolved.
+func bindIndex(t *testing.T) *Index {
+	t.Helper()
+	env, err := cel.NewEnv(
+		ext.Bindings(),
+		cel.Variable(cpObjVar, cel.ObjectType("test.pkg.Widget")),
+		cel.Variable(cpUserName, cel.StringType),
+	)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+	return Build(env, cpTestFDSet())
+}
+
+// TestBindVariableCompletionInScope verifies a cel.bind bound variable is
+// offered as a completion inside its scope (the third argument).
+func TestBindVariableCompletionInScope(t *testing.T) {
+	ix := bindIndex(t)
+	src := `cel.bind(secret, "hello", secret)`
+	// Cursor just before the closing paren, i.e. after the body's `secret`.
+	items := ix.Completion(src, 0, len(src)-1)
+	if _, ok := cpFindItem(items, "secret"); !ok {
+		t.Errorf("Completion = %+v, want the in-scope bound variable secret", items)
+	}
+}
+
+// TestBindVariableMemberCompletion verifies member completion on a cel.bind
+// bound variable resolves the bound value's type and offers its fields.
+func TestBindVariableMemberCompletion(t *testing.T) {
+	ix := bindIndex(t)
+	// `item` is bound to the Widget `w`; complete a member prefix on it inside
+	// the body. The document stays parseable so the binding can be resolved.
+	src := `cel.bind(item, w, item.na) && true`
+	off := strings.Index(src, "item.na") + len("item.na")
+	items := ix.Completion(src, 0, off)
+	if _, ok := cpFindItem(items, cpFieldName); !ok {
+		t.Errorf("Completion = %+v, want Widget member %q", items, cpFieldName)
 	}
 }

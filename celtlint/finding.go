@@ -14,8 +14,11 @@ import (
 	"github.com/udaltsovkdotru/celt/celtsource"
 )
 
+// Position is a zero-based line/column position in a source file.
 type Position = celtsource.Position
 
+// Span is a source range with an optional label used to annotate a finding's
+// secondary locations.
 type Span struct {
 	Start   Position
 	End     Position

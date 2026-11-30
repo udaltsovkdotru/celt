@@ -135,6 +135,9 @@ func resolveSettings(cfg Config) (settings, error) {
 	return s, nil
 }
 
+// Format formats src as a complete document: any leading `//` doc comment is
+// preserved above a blank line, followed by the formatted expression and a
+// trailing newline. cfg selects the enabled format rules.
 func Format(src string, cfg Config) (string, error) {
 	s, err := resolveSettings(cfg)
 	if err != nil {
@@ -153,6 +156,8 @@ func Format(src string, cfg Config) (string, error) {
 	return b.String(), nil
 }
 
+// FormatExpr formats the CEL expression in src using the rules enabled by cfg,
+// without the leading-doc and trailing-newline handling of Format.
 func FormatExpr(src string, cfg Config) (string, error) {
 	s, err := resolveSettings(cfg)
 	if err != nil {

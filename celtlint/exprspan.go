@@ -6,6 +6,9 @@ import (
 	"github.com/udaltsovkdotru/celt/celtsource"
 )
 
+// ExprOffsets returns the byte offsets [startOff, endOff) of the expression
+// node e in content, using its offset range when available and falling back to
+// a single-column span computed from its start location.
 func ExprOffsets(sInfo *celast.SourceInfo, ro []int, content string, e celast.Expr) (startOff, endOff int) {
 	if r, ok := sInfo.GetOffsetRange(e.ID()); ok {
 		return celtsource.ByteOffset(ro, int(r.Start)), celtsource.ByteOffset(ro, int(r.Stop))
@@ -15,6 +18,9 @@ func ExprOffsets(sInfo *celast.SourceInfo, ro []int, content string, e celast.Ex
 	return off, off + 1
 }
 
+// ExprByteSpan returns the minimal byte span [startOff, endOff) covering e and
+// all of its descendants, widening a select's stop past its field name so the
+// whole field is included.
 func ExprByteSpan(sInfo *celast.SourceInfo, ro []int, e celast.Expr) (startOff, endOff int) {
 	startOff = -1
 	celtsource.Walk(e, func(n celast.Expr) {

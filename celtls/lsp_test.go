@@ -13,6 +13,7 @@ import (
 
 	"github.com/udaltsovkdotru/celt/celtfmt"
 	"github.com/udaltsovkdotru/celt/celtfmt/rules"
+	"github.com/udaltsovkdotru/celt/celtindex"
 	"github.com/udaltsovkdotru/celt/celtlint"
 )
 
@@ -20,6 +21,9 @@ const lsTestURI = protocol.DocumentURI("file:///test.cel")
 
 // lsFormattedDoc is the canonical formatting of "1 + 2".
 const lsFormattedDoc = "1 + 2\n"
+
+// lsFnArgType is the fake join function's argument and result type.
+const lsFnArgType = "string"
 
 // lsNewAnalyzer builds an Analyzer over an env whose standard library plus the
 // given options are registered, mirroring how the celt tools configure the
@@ -204,9 +208,18 @@ func TestServerCompletionUnknownURI(t *testing.T) {
 
 type lsPlaceholderAnalyzer struct{ Analyzer }
 
-func (lsPlaceholderAnalyzer) Completion(_ string, _, _ int) []celtlint.CompletionItem {
-	return []celtlint.CompletionItem{{
-		Label: "join", InsertText: "join(${1:separator}, $2)$0", InsertTextFormat: celtlint.InsertTextFormatSnippet,
+func (lsPlaceholderAnalyzer) Index() *celtindex.Index {
+	return celtindex.Build(nil, nil)
+}
+
+func (lsPlaceholderAnalyzer) Completion(_ string, _, _ int) []celtindex.CompletionItem {
+	return []celtindex.CompletionItem{{
+		Label: "join",
+		Kind:  celtindex.KindFunction,
+		Symbol: &celtindex.Function{
+			Name:      "join",
+			Overloads: []celtindex.Overload{{ArgTypes: []string{lsFnArgType}, ResultType: lsFnArgType}},
+		},
 	}}
 }
 

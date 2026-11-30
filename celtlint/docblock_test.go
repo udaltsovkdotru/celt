@@ -48,8 +48,7 @@ func TestParseUnexpandedValid(t *testing.T) {
 			content: `has({"a": 1}.a)`,
 			check: func(t *testing.T, root celast.Expr) {
 				t.Helper()
-				// has() is parsed into a call whose expansion is deferred until
-				// checking; parsing must not expand it into a test-only select.
+				// has() must stay unexpanded at parse time.
 				if root.Kind() != celast.CallKind {
 					t.Errorf("root kind = %v, want call (macro not expanded at parse time)", root.Kind())
 				}

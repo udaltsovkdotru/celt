@@ -8,6 +8,7 @@ import (
 	"cel.dev/cel-go/parser"
 )
 
+// Parse parses src into a CEL AST, enabling optional syntax.
 func Parse(src common.Source) (*celast.AST, error) {
 	p, err := parser.NewParser(parser.EnableOptionalSyntax(true))
 	if err != nil {
@@ -20,6 +21,7 @@ func Parse(src common.Source) (*celast.AST, error) {
 	return parsed, nil
 }
 
+// Walk visits every expression in e, including e itself, in pre-order.
 func Walk(e celast.Expr, visit func(celast.Expr)) {
 	if e == nil {
 		return

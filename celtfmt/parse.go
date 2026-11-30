@@ -673,7 +673,7 @@ func (b *celConverter) buildOperator(e celast.Expr, display string, forbidOpen, 
 	// after the whole expression or be claimed by an enclosing container.
 	// Capture those in the gap between the operands' spans; a parenthesized
 	// wrapper around the bin skips them. The bin owns them, so they are claimed
-	// to stop an enclosing container from also rendering them (issue 14).
+	// to stop an enclosing container from also rendering them.
 	_, le := b.span(args[0])
 	rs, _ := b.span(args[1])
 	var between []elem

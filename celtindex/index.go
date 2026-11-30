@@ -1,9 +1,15 @@
 // Package celtindex is the public name/member/type index of a CEL environment.
-// It records the identifiers the environment makes visible (variables,
-// functions, macros, enum values and fields, message members and their
-// presence kinds) and answers structural queries used by lint rules and the
-// LSP server (completions, hover). The index is a pure data structure: it has
-// no rules and no fuzzy/spell logic (that lives in pkg/celtspell).
+// It records the identifiers the environment makes visible and how they relate:
+// variables, functions, macros, enums and enum values, message fields and their
+// presence kinds. Each kind is stored as a struct (see the per-kind structs at
+// the end of this file) in a map keyed by its qualified name, carrying both
+// structure (types, members, presence) and documentation (descriptions,
+// signatures). The maps are never handed out;
+// consumers read them through the query methods (Candidates, MemberCandidates,
+// TypeMembers, FieldPresence, ...) and the read-only getters (Variable, Function,
+// Enum, FieldFor, ...). Rendering the structs to text is a separate concern that
+// lives in the consuming layer (celtlint, celtls). The index has no rules and no
+// fuzzy/spell logic (that lives in pkg/celtspell).
 package celtindex
 
 import (
@@ -14,8 +20,12 @@ import (
 	"strings"
 
 	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common"
+	"cel.dev/cel-go/common/decls"
 	celtypes "cel.dev/cel-go/common/types"
 	celref "cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/parser"
+
 	descriptorpb "google.golang.org/protobuf/types/descriptorpb"
 )
 
@@ -76,296 +86,699 @@ var celConstants = []Candidate{
 	{Name: "null", Kind: KindValue},
 }
 
-// Index is the structural index of an environment: what identifiers exist and
-// how they relate (members, enum values, presence). It is built once per
-// environment and shared by the analyzer and the LSP server.
+// Index is the structural + documentation index of an environment. Each kind of
+// symbol is stored in a map keyed by its qualified name. It is built once per
+// environment with Build and shared by the analyzer and the LSP server.
 type Index struct {
-	valid          map[string]bool
-	candidates     []Candidate
-	enumValueCands map[string][]Candidate
-	// ambiguousEnumShort records short enum names that were seen under more
-	// than one fully qualified name (e.g. a.Status and b.Status). Such a short
-	// name never maps to a single set of members, even if later enums make it
-	// look otherwise, so it must not be offered as an unqualified receiver.
-	ambiguousEnumShort map[string]bool
-	objFields          map[string][]Candidate
-	typeMembers        map[string][]Candidate
-	fieldTypes         map[string]map[string]string
-	varTypes           map[string]string
-	listElem           map[string]string
-	memberFns          map[string][]string
-	receiverMacros     []string
-	strFields          map[string]bool
-	macroKeywords      []string
-	optionalFields     map[string]map[string]PresenceKind
+	env        *cel.Env              // retained for compile-backed resolution (completion, receiver typing)
+	variables  map[string]*Variable  // name -> variable
+	functions  map[string]*Function  // name -> function
+	macros     map[string]*Macro     // name -> macro
+	enums      map[string]*Enum      // fully-qualified name -> enum
+	enumValues map[string]*EnumValue // "EnumFull.Value" -> value
+	fields     map[string]*Field     // "Type.field" -> field
+	messages   map[string]*Message   // fully-qualified name -> message
 
-	enumFields map[string]map[string]string
-	enumValues map[string]map[int64]string
-	enumShort  map[string]string
+	// Candidates in declaration order, for Candidates() and misspell ranking.
+	candidates []Candidate
+	// candidateNames dedupes candidates by name (first kind wins).
+	candidateNames map[string]bool
+	// namespaces are dotted qualifiers (package prefixes and `cel`) that are
+	// known names but not symbols; they resolve as receivers but aren't offered
+	// as misspell candidates.
+	namespaces map[string]bool
 }
 
-// Build indexes an environment. Native types are resolved via the env's type
-// provider, and descriptor-backed proto types via fdset (which may be nil).
+// Build indexes an environment, producing the per-kind struct maps. Native
+// types are resolved via the env's type provider, descriptor-backed proto types
+// via fdset (which may be nil), and descriptions come from both.
 func Build(env *cel.Env, fdset *descriptorpb.FileDescriptorSet) *Index {
 	ix := &Index{
-		valid:              map[string]bool{},
-		enumValueCands:     map[string][]Candidate{},
-		ambiguousEnumShort: map[string]bool{},
-		objFields:          map[string][]Candidate{},
-		typeMembers:        map[string][]Candidate{},
-		fieldTypes:         map[string]map[string]string{},
-		varTypes:           map[string]string{},
-		listElem:           map[string]string{},
-		memberFns:          map[string][]string{},
-		strFields:          map[string]bool{},
-		optionalFields:     map[string]map[string]PresenceKind{},
-		enumFields:         map[string]map[string]string{},
-		enumValues:         map[string]map[int64]string{},
-		enumShort:          map[string]string{},
+		env:            env,
+		variables:      map[string]*Variable{},
+		functions:      map[string]*Function{},
+		macros:         map[string]*Macro{},
+		enums:          map[string]*Enum{},
+		enumValues:     map[string]*EnumValue{},
+		fields:         map[string]*Field{},
+		messages:       map[string]*Message{},
+		candidateNames: map[string]bool{},
+		namespaces:     map[string]bool{},
 	}
+	ix.indexEnv(env)
+	ix.indexDescriptor(fdset)
+	// Any top-level variable typed as a message gets its fields resolved so that
+	// member access and has() analysis work for every object-typed variable, not
+	// just one fixed variable. Descriptor-backed messages are already indexed;
+	// native Go structs are resolved through the env's type provider.
+	if env != nil {
+		provider := env.CELTypeProvider()
+		for _, v := range env.Variables() {
+			t := v.Type()
+			if t == nil || t.Kind() != celtypes.StructKind {
+				continue
+			}
+			tn := t.TypeName()
+			if _, ok := ix.messages[tn]; !ok && provider != nil {
+				ix.resolveNative(tn, provider)
+			}
+		}
+	}
+	return ix
+}
 
-	ix.indexFunctions(env)
+// indexEnv indexes functions, macros, variables and constants from the CEL
+// environment.
+func (ix *Index) indexEnv(env *cel.Env) {
+	if env == nil {
+		return
+	}
+	for name, fd := range env.Functions() {
+		if !IsUserIdent(name) {
+			continue
+		}
+		if f := docForFunction(name, fd); len(f.Overloads) > 0 {
+			ix.functions[name] = &f
+			ix.add(name, KindFunction)
+		}
+	}
 	// The `cel` namespace is reserved by cel-go for standard macros such as
 	// `cel.bind` (ext.Bindings) and `cel.@inline`. It is a namespace qualifier,
 	// not a free identifier, so it is indexed as a known name.
-	ix.addValid("cel")
+	ix.namespaces["cel"] = true
 	for _, m := range env.Macros() {
-		ix.add(m.Function(), KindMacro)
-		ix.macroKeywords = append(ix.macroKeywords, m.Function())
-		if m.IsReceiverStyle() {
-			ix.receiverMacros = append(ix.receiverMacros, m.Function())
+		if name := m.Function(); IsUserIdent(name) {
+			ix.macros[name] = &Macro{Name: name, Desc: macroDescription(m), ReceiverStyle: m.IsReceiverStyle()}
+			ix.add(name, KindMacro)
 		}
 	}
 	for _, v := range env.Variables() {
-		ix.add(v.Name(), KindVariable)
-		if t := v.Type(); t != nil && t.Kind() == celtypes.StructKind {
-			ix.varTypes[v.Name()] = t.TypeName()
+		if name := v.Name(); IsUserIdent(name) {
+			ix.variables[name] = &Variable{Name: name, Type: TypeName(v.Type()), Desc: v.Description()}
+			ix.add(name, KindVariable)
 		}
 	}
 	for _, c := range celConstants {
 		ix.add(c.Name, c.Kind)
 	}
-
-	typeFields, objRefs, fieldTypes := ix.indexDescriptor(fdset)
-	// Any top-level variable typed as a message gets its fields resolved so
-	// that member access and has() analysis work for every object-typed
-	// variable declared in the environment, not just one fixed variable.
-	// Proto messages are keyed off the descriptor; native Go structs are
-	// resolved through the env's type provider.
-	provider := env.CELTypeProvider()
-	for _, v := range env.Variables() {
-		t := v.Type()
-		if t == nil || t.Kind() != celtypes.StructKind {
-			continue
-		}
-		if fields, ok := typeFields[t.TypeName()]; ok {
-			ix.objFields[v.Name()] = fields
-		} else if provider != nil {
-			ix.resolveNative(v.Name(), t.TypeName(), typeFields, provider)
-		}
-	}
-	for name, typeName := range objRefs {
-		if fields, ok := typeFields[typeName]; ok {
-			ix.objFields[name] = fields
-		}
-	}
-	// Index members by full type name so a dotted receiver path can be
-	// resolved to the correct type's fields.
-	for typeName, fields := range typeFields {
-		ix.typeMembers[typeName] = fields
-	}
-	ix.fieldTypes = fieldTypes
-	return ix
 }
 
-// indexDescriptor walks the FileDescriptorSet, indexing top-level enums and
-// messages, and returns the accumulated type-field, object-reference and
-// field-type maps used to resolve member access.
-func (ix *Index) indexDescriptor(fdset *descriptorpb.FileDescriptorSet) (typeFields map[string][]Candidate,
-	objRefs map[string]string, fieldTypes map[string]map[string]string) {
-	typeFields = map[string][]Candidate{}
-	objRefs = map[string]string{}
-	fieldTypes = map[string]map[string]string{}
+// add records a candidate by name (deduped; the first kind wins), mirroring the
+// flat CEL identifier namespace.
+func (ix *Index) add(name string, kind Kind) {
+	if name == "" || !IsUserIdent(name) {
+		return
+	}
+	if ix.candidateNames[name] {
+		return
+	}
+	ix.candidateNames[name] = true
+	ix.candidates = append(ix.candidates, Candidate{Name: name, Kind: kind})
+}
+
+// indexDescriptor walks the FileDescriptorSet, indexing messages (with fields
+// and presence) and enums (with values), including their source comments.
+func (ix *Index) indexDescriptor(fdset *descriptorpb.FileDescriptorSet) {
+	if fdset == nil {
+		return
+	}
 	for _, f := range fdset.GetFile() {
 		pkg := f.GetPackage()
-		// Every `.`-separated prefix of a fully-qualified name is a namespace
-		// qualifier (e.g. `com` and `com.example` in `com.example.Widget`), so
-		// a rule may reference them as the receiver of a member access without
-		// the misspell rule treating them as unknown free identifiers.
 		ix.indexNamespaces(pkg)
+		locations := f.GetSourceCodeInfo().GetLocation()
 		isProto3 := f.GetSyntax() == "proto3"
-		for _, e := range f.GetEnumType() {
-			full := strings.TrimPrefix(fmt.Sprintf("%s.%s", pkg, e.GetName()), ".")
-			ix.indexNamespaces(full)
-			vals := make(map[int64]string, len(e.GetValue()))
-			for _, v := range e.GetValue() {
-				vals[int64(v.GetNumber())] = v.GetName()
-			}
-			ix.enumValues[full] = vals
-			ix.enumShort[full] = e.GetName()
-			ix.addEnum(full, e)
+		for ei, e := range f.GetEnumType() {
+			ix.indexEnum(locations, []int32{fileEnumType, int32(ei)}, pkg, e)
 		}
-		for _, m := range f.GetMessageType() {
-			ix.indexMessage(pkg, "", m, typeFields, objRefs, fieldTypes, isProto3)
+		for mi, m := range f.GetMessageType() {
+			ix.indexMessage(pkg, "", m, locations, []int32{fileMessageType, int32(mi)}, isProto3)
 		}
 	}
-	return typeFields, objRefs, fieldTypes
 }
 
 // indexNamespaces registers every proper `.`-separated prefix of name as a
-// namespace qualifier. These are the leading segments of a dotted qualified
-// name (a package or enclosing type), which are referenced as receivers but
-// resolve through the type system rather than as top-level identifiers.
+// namespace qualifier.
 func (ix *Index) indexNamespaces(name string) {
 	for i := range len(name) {
 		if name[i] == '.' && i > 0 {
-			ix.addValid(name[:i])
+			ix.namespaces[name[:i]] = true
 		}
 	}
+}
+
+// indexEnum indexes one enum type and its values. full is the fully-qualified
+// name of the enclosing message, or the package for a top-level enum.
+func (ix *Index) indexEnum(locations []*descriptorpb.SourceCodeInfo_Location, path []int32, full string, e *descriptorpb.EnumDescriptorProto) {
+	enumFull := qualify(full, e.GetName())
+	enumDesc := ""
+	if loc := matchLocation(locations, path); loc != nil {
+		enumDesc = fieldComment(loc)
+	}
+	vals := make([]EnumValue, 0, len(e.GetValue()))
+	for vi, v := range e.GetValue() {
+		valDesc := ""
+		if loc := matchLocation(locations, appendPath(path, enumValueField, int32(vi))); loc != nil {
+			valDesc = fieldComment(loc)
+		}
+		ev := EnumValue{Name: v.GetName(), Number: v.GetNumber(), EnumShort: e.GetName(), Desc: valDesc}
+		ix.enumValues[enumFull+"."+v.GetName()] = &ev
+		vals = append(vals, ev)
+		ix.add(v.GetName(), KindValue)
+	}
+	// A bare (unqualified) enum name resolves while unambiguous (see enumFor).
+	ix.enums[enumFull] = &Enum{Name: enumFull, Short: e.GetName(), Values: vals, Desc: enumDesc}
+	ix.add(e.GetName(), KindEnum)
 }
 
 func (ix *Index) indexMessage(pkg, prefix string, m *descriptorpb.DescriptorProto,
-	typeFields map[string][]Candidate, objRefs map[string]string,
-	fieldTypes map[string]map[string]string, isProto3 bool) {
-	full := strings.TrimPrefix(fmt.Sprintf("%s.%s%s", pkg, prefix, m.GetName()), ".")
+	locations []*descriptorpb.SourceCodeInfo_Location, path []int32, isProto3 bool) {
+	full := qualify(pkg, prefix+m.GetName())
 	ix.indexNamespaces(full)
 
-	var enumFields map[string]string
-	var fields []Candidate
-	for _, fd := range m.GetField() {
-		name := fd.GetName()
-		if enumType := ix.indexField(full, name, fd, isProto3, objRefs, fieldTypes); enumType != "" {
-			if enumFields == nil {
-				enumFields = map[string]string{}
-			}
-			enumFields[name] = enumType
-		}
-		fields = append(fields, Candidate{Name: name, Kind: KindField})
+	var fields []Field
+	for fi, fd := range m.GetField() {
+		fld := indexField(full, fd, locations, appendPath(path, msgField, int32(fi)), isProto3, len(m.GetField()))
+		ix.fields[full+"."+fd.GetName()] = fld
+		fields = append(fields, *fld)
+		ix.add(fd.GetName(), KindField)
 	}
-	if len(enumFields) > 0 {
-		ix.enumFields[full] = enumFields
+	ix.messages[full] = &Message{FullName: full, Name: m.GetName(), Fields: fields}
+
+	for ei, e := range m.GetEnumType() {
+		ix.indexEnum(locations, appendPath(path, msgEnumType, int32(ei)), full, e)
 	}
-	if len(fields) > 0 {
-		typeFields[full] = fields
-	}
-	ix.indexNestedEnums(full, m)
-	for _, nested := range m.GetNestedType() {
-		ix.indexMessage(pkg, prefix+m.GetName()+".", nested, typeFields, objRefs, fieldTypes, isProto3)
+	for ni, nm := range m.GetNestedType() {
+		ix.indexMessage(pkg, prefix+m.GetName()+".", nm, locations, appendPath(path, msgNestedType, int32(ni)), isProto3)
 	}
 }
 
-// indexField indexes a single message field: its presence kind, member name,
-// and (for enum, message and string fields) the type it references. It returns
-// the fully-qualified enum type name for an enum field, or "" otherwise.
-func (ix *Index) indexField(full, name string, fd *descriptorpb.FieldDescriptorProto,
-	isProto3 bool, objRefs map[string]string, fieldTypes map[string]map[string]string) string {
-	if fd.GetLabel() != descriptorpb.FieldDescriptorProto_LABEL_REPEATED {
+// indexField indexes a single message field: its type, presence kind and, for
+// enum fields, the type it references.
+func indexField(full string, fd *descriptorpb.FieldDescriptorProto,
+	locations []*descriptorpb.SourceCodeInfo_Location, path []int32, isProto3 bool, fieldCount int) *Field {
+	f := &Field{
+		TypeName: full,
+		Name:     fd.GetName(),
+		Type:     FieldElemType(fd),
+		Repeated: fd.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_REPEATED,
+		More:     fieldCount > 1,
+	}
+	if loc := matchLocation(locations, path); loc != nil {
+		f.Desc = fieldComment(loc)
+	}
+	if !f.Repeated {
 		switch {
 		case isProto3:
-			ix.addPresence(full, name, PresenceProto3Value)
+			f.Presence |= PresenceProto3Value
 			if fd.GetProto3Optional() {
-				ix.addPresence(full, name, PresenceProto3Optional)
+				f.Presence |= PresenceProto3Optional
 			}
 		case fd.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL:
-			ix.addPresence(full, name, PresenceProto2Existence)
+			f.Presence |= PresenceProto2Existence
 		}
 	}
-	ix.add(name, KindField)
-	switch {
-	case fd.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_REPEATED:
-		// A repeated field is a list; a repeated enum is a list of enum
-		// values, not a scalar enum, so it must be classified as such
-		// BEFORE the scalar enum case below (otherwise `p.states == []` is
-		// mistaken for a scalar-enum comparison).
-		ix.listElem[name] = FieldElemType(fd)
-	case fd.GetType() == descriptorpb.FieldDescriptorProto_TYPE_ENUM:
-		return strings.TrimPrefix(fd.GetTypeName(), ".")
-	case fd.GetType() == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE:
-		child := strings.TrimPrefix(fd.GetTypeName(), ".")
-		if fieldTypes[full] == nil {
-			fieldTypes[full] = map[string]string{}
+	if fd.GetType() == descriptorpb.FieldDescriptorProto_TYPE_ENUM && fd.GetLabel() != descriptorpb.FieldDescriptorProto_LABEL_REPEATED {
+		// A repeated enum field is a list of enum values, not a scalar enum.
+		f.EnumType = strings.TrimPrefix(fd.GetTypeName(), ".")
+	}
+	return f
+}
+
+// docForFunction builds a Function from its declaration, capturing overloads
+// with their receiver, argument and result types.
+func docForFunction(name string, fd *decls.FunctionDecl) Function {
+	f := Function{Name: name, Desc: fd.Description()}
+	for _, o := range fd.OverloadDecls() {
+		args := o.ArgTypes()
+		if o.IsMemberFunction() && len(args) > 0 {
+			f.Overloads = append(f.Overloads, Overload{
+				ReceiverType: TypeName(args[0]),
+				ReceiverElem: receiverElemOf(args[0]),
+				ReceiverKey:  receiverKeyOf(args[0]),
+				ArgTypes:     joinTypeNames(args[1:]),
+				ResultType:   TypeName(o.ResultType()),
+			})
+			continue
 		}
-		fieldTypes[full][name] = child
-		objRefs[name] = child
-	case fd.GetType() == descriptorpb.FieldDescriptorProto_TYPE_STRING:
-		ix.strFields[name] = true
+		f.Overloads = append(f.Overloads, Overload{
+			ArgTypes:   joinTypeNames(args),
+			ResultType: TypeName(o.ResultType()),
+		})
+	}
+	return f
+}
+
+func receiverElemOf(t *celtypes.Type) string {
+	if t != nil && t.Kind() == celtypes.ListKind {
+		if p := t.Parameters(); len(p) > 0 {
+			return TypeName(p[0])
+		}
 	}
 	return ""
 }
 
-// indexNestedEnums registers the enums nested inside a message under the
-// message's fully-qualified name.
-func (ix *Index) indexNestedEnums(full string, m *descriptorpb.DescriptorProto) {
-	for _, e := range m.GetEnumType() {
-		enumFull := full + "." + e.GetName()
-		vals := make(map[int64]string, len(e.GetValue()))
-		for _, v := range e.GetValue() {
-			vals[int64(v.GetNumber())] = v.GetName()
+// receiverKeyOf returns the internal key a member-function receiver is matched
+// against: "list[<elem>]" for a concrete list element, "list" for a generic
+// list, or the receiver's type name otherwise.
+func receiverKeyOf(t *celtypes.Type) string {
+	if t == nil {
+		return ""
+	}
+	if t.Kind() == celtypes.ListKind {
+		p := t.Parameters()
+		if len(p) == 0 || isGenericElem(p[0]) {
+			return "list"
 		}
-		ix.enumValues[enumFull] = vals
-		ix.enumShort[enumFull] = e.GetName()
-		ix.addEnum(enumFull, e)
+		return "list[" + ShortTypeName(TypeName(p[0])) + "]"
 	}
+	return t.TypeName()
 }
 
-func (ix *Index) addEnum(fullName string, e *descriptorpb.EnumDescriptorProto) {
-	ix.add(e.GetName(), KindEnum)
-	var valueCands []Candidate
-	for _, v := range e.GetValue() {
-		ix.add(v.GetName(), KindValue)
-		valueCands = append(valueCands, Candidate{Name: v.GetName(), Kind: KindValue})
+func joinTypeNames(ts []*celtypes.Type) []string {
+	parts := make([]string, len(ts))
+	for i, t := range ts {
+		parts[i] = TypeName(t)
 	}
-	// Key members by the fully qualified name so same-named enums in distinct
-	// packages (e.g. a.Status and b.Status) each resolve their own values.
-	ix.enumValueCands[fullName] = valueCands
-	// A bare (unqualified) receiver still completes when the short name is
-	// unambiguous; once two distinct enums share a short name, that name no
-	// longer identifies a single set of members, so callers must use the
-	// qualified name. The ambiguity is remembered rather than inferred from the
-	// absence of an alias, so a third enum with the same short name cannot make
-	// the name look unambiguous again.
-	short := e.GetName()
-	if ix.ambiguousEnumShort[short] {
-		return
-	}
-	if prev, ok := ix.enumValueCands[short]; !ok {
-		ix.enumValueCands[short] = valueCands
-	} else if !slices.EqualFunc(prev, valueCands, func(a, b Candidate) bool { return a.Name == b.Name && a.Kind == b.Kind }) {
-		delete(ix.enumValueCands, short)
-		ix.ambiguousEnumShort[short] = true
-	}
+	return parts
 }
 
-// addPresence ORs a presence kind onto a field of a message type (by short
-// name).
-func (ix *Index) addPresence(typeName, field string, k PresenceKind) {
-	if ix.optionalFields[typeName] == nil {
-		ix.optionalFields[typeName] = map[string]PresenceKind{}
+func macroDescription(m parser.Macro) string {
+	d, ok := m.(interface{ Documentation() *common.Doc })
+	if !ok {
+		return ""
 	}
-	ix.optionalFields[typeName][field] |= k
+	if doc := d.Documentation(); doc != nil {
+		return doc.Description
+	}
+	return ""
 }
+
+// --- member / type resolution -------------------------------------------------
+
+// messageFor returns the message matching name (fully-qualified, or the
+// unambiguous short name).
+func (ix *Index) messageFor(name string) *Message {
+	if m, ok := ix.messages[name]; ok {
+		return m
+	}
+	for _, m := range ix.messages {
+		if m.Name == name {
+			return m
+		}
+	}
+	return nil
+}
+
+// enumFor returns the enum matching name (fully-qualified, or the unambiguous
+// short name).
+func (ix *Index) enumFor(name string) *Enum {
+	if e, ok := ix.enums[name]; ok {
+		return e
+	}
+	var match *Enum
+	count := 0
+	for _, e := range ix.enums {
+		if e.Short == name {
+			match = e
+			count++
+		}
+	}
+	if count != 1 {
+		return nil
+	}
+	return match
+}
+
+// fieldByName returns the field named name (bare name), or nil.
+func (ix *Index) fieldByName(name string) *Field {
+	for _, f := range ix.fields {
+		if f.Name == name {
+			return f
+		}
+	}
+	return nil
+}
+
+// enumValueByName returns the enum value named name (bare name), or nil.
+func (ix *Index) enumValueByName(name string) *EnumValue {
+	for _, v := range ix.enumValues {
+		if v.Name == name {
+			return v
+		}
+	}
+	return nil
+}
+
+func fieldCands(m *Message) []Candidate {
+	out := make([]Candidate, 0, len(m.Fields))
+	for _, f := range m.Fields {
+		out = append(out, Candidate{Name: f.Name, Kind: KindField})
+	}
+	return out
+}
+
+func enumValueCands(e *Enum) []Candidate {
+	out := make([]Candidate, 0, len(e.Values))
+	for _, v := range e.Values {
+		out = append(out, Candidate{Name: v.Name, Kind: KindValue})
+	}
+	return out
+}
+
+// --- query methods -------------------------------------------------------------
+
+// Valid reports whether name is a known top-level identifier or namespace
+// qualifier.
+func (ix *Index) Valid(name string) bool {
+	if ix.namespaces[name] {
+		return true
+	}
+	if _, ok := ix.variables[name]; ok {
+		return true
+	}
+	if _, ok := ix.functions[name]; ok {
+		return true
+	}
+	if _, ok := ix.macros[name]; ok {
+		return true
+	}
+	if ix.enumFor(name) != nil {
+		return true
+	}
+	if ix.enumValueByName(name) != nil {
+		return true
+	}
+	if ix.fieldByName(name) != nil {
+		return true
+	}
+	return false
+}
+
+// Candidates returns the known top-level identifiers in declaration order.
+func (ix *Index) Candidates() []Candidate { return ix.candidates }
+
+// MemberCandidates returns the members of an identifier, if it is a known
+// receiver (enum type, object field chain, or function-bearing type).
+func (ix *Index) MemberCandidates(receiver string) (MemberKind, []Candidate) {
+	if e := ix.enumFor(receiver); e != nil {
+		return MemberEnumValue, enumValueCands(e)
+	}
+	if m := ix.messageFor(receiver); m != nil {
+		return MemberObjField, fieldCands(m)
+	}
+	if v, ok := ix.variables[receiver]; ok {
+		if m := ix.messageFor(v.Type); m != nil {
+			return MemberObjField, fieldCands(m)
+		}
+	}
+	if fn := ix.FnCands(receiver); len(fn) > 0 {
+		return MemberFunction, fn
+	}
+	return MemberNone, nil
+}
+
+// TypeMembers returns the member candidates of a message type, keyed by its
+// fully-qualified (or unambiguous short) type name, or nil when not indexed.
+func (ix *Index) TypeMembers(typeName string) []Candidate {
+	if m := ix.messageFor(typeName); m != nil {
+		return fieldCands(m)
+	}
+	return nil
+}
+
+// MemberCandidatesPath resolves the members of a possibly dotted receiver
+// path (e.g. "a.child") from the base variable's type, so that two receivers
+// that happen to share a bare field name (a.child vs b.child) resolve to their
+// own types' fields rather than colliding. It falls back to MemberCandidates
+// for bare receivers.
+func (ix *Index) MemberCandidatesPath(receiver string) (MemberKind, []Candidate) {
+	if kind, cands := ix.MemberCandidates(receiver); kind != MemberNone {
+		return kind, cands
+	}
+	parts := strings.Split(receiver, ".")
+	if len(parts) < 2 {
+		return MemberNone, nil
+	}
+	cur, ok := ix.variables[parts[0]]
+	if !ok {
+		return ix.MemberCandidates(parts[len(parts)-1])
+	}
+	curType := cur.Type
+	for _, field := range parts[1:] {
+		child, ok := ix.childType(curType, field)
+		if !ok {
+			return MemberNone, nil
+		}
+		curType = child
+	}
+	if m := ix.messageFor(curType); m != nil {
+		return MemberObjField, fieldCands(m)
+	}
+	return ix.MemberCandidates(parts[len(parts)-1])
+}
+
+// childType returns the fully-qualified message type of field on a message of
+// type curType, or "" when the field is not a message reference.
+func (ix *Index) childType(curType, field string) (string, bool) {
+	m := ix.messageFor(curType)
+	if m == nil {
+		return "", false
+	}
+	for _, f := range m.Fields {
+		if f.Name == field && f.Type != "" {
+			// f.Type is the short name; resolve to the full message.
+			if child := ix.messageFor(f.Type); child != nil {
+				return child.FullName, true
+			}
+			return f.Type, true
+		}
+	}
+	return "", false
+}
+
+// ReceiverTypeName resolves a possibly dotted receiver path (e.g. "a.child")
+// to the full type name of its last element, by walking the field-type index
+// from the base variable's type. It returns "" when the path can't be resolved.
+func (ix *Index) ReceiverTypeName(receiver string) string {
+	parts := strings.Split(receiver, ".")
+	cur, ok := ix.variables[parts[0]]
+	if !ok {
+		return ""
+	}
+	curType := cur.Type
+	for _, field := range parts[1:] {
+		child, ok := ix.childType(curType, field)
+		if !ok {
+			return ""
+		}
+		curType = child
+	}
+	return curType
+}
+
+// ChainTypeName resolves baseType followed by the dotted field chain to the
+// final type name by walking the field-type index.
+func (ix *Index) ChainTypeName(baseType string, chain []string) string {
+	curType := baseType
+	for _, field := range chain {
+		child, ok := ix.childType(curType, field)
+		if !ok {
+			return ""
+		}
+		curType = child
+	}
+	return curType
+}
+
+// ReceiverElem returns the element type of a repeated-field or string-field
+// receiver, if any, used to scope member-function completions.
+func (ix *Index) ReceiverElem(receiver string) string {
+	f := ix.fieldByName(receiver)
+	if f == nil {
+		return ""
+	}
+	if f.Repeated {
+		return f.Type
+	}
+	if f.Type == typeString {
+		return typeString
+	}
+	return ""
+}
+
+// memberFnNames returns the member-function names whose receiver key is key.
+func (ix *Index) memberFnNames(key string) []string {
+	var out []string
+	for name, f := range ix.functions {
+		for _, o := range f.Overloads {
+			if o.ReceiverKey == key && !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+// receiverMacroNames returns the receiver-style macro names.
+func (ix *Index) receiverMacroNames() []string {
+	var out []string
+	for name, m := range ix.macros {
+		if m.ReceiverStyle {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func functionCands(names []string) []Candidate {
+	out := make([]Candidate, 0, len(names))
+	for _, name := range names {
+		out = append(out, Candidate{Name: name, Kind: KindFunction})
+	}
+	return out
+}
+
+// FnCands returns the member functions applicable to a receiver.
+func (ix *Index) FnCands(receiver string) []Candidate {
+	f := ix.fieldByName(receiver)
+	if f == nil {
+		return nil
+	}
+	if f.Repeated {
+		names := ix.memberFnNames("list")
+		names = append(names, ix.memberFnNames("list["+f.Type+"]")...)
+		names = append(names, ix.receiverMacroNames()...)
+		return functionCands(names)
+	}
+	if f.Type == typeString {
+		return functionCands(ix.memberFnNames(typeString))
+	}
+	return nil
+}
+
+// MemberFunction reports whether receiver declares a member function named
+// name.
+func (ix *Index) MemberFunction(receiver, name string) bool {
+	t := ix.ReceiverTypeName(receiver)
+	if t == "" {
+		return false
+	}
+	f := ix.functions[name]
+	if f != nil {
+		for _, o := range f.Overloads {
+			if o.ReceiverKey == t || o.ReceiverType == t {
+				return true
+			}
+		}
+	}
+	// A repeated-field receiver resolves to its element type (t), but its
+	// member functions and receiver-style macros are declared on the enclosing
+	// list type (e.g. "list[Item]"). Match them the same way the completion
+	// path scopes them — via the field's element type — so a list-receiver
+	// function or macro is recognized on c.items without treating a scalar Item
+	// field as a list.
+	if rf := ix.fieldByName(lastSegment(receiver)); rf != nil && rf.Repeated {
+		if m, ok := ix.macros[name]; ok && m.ReceiverStyle {
+			return true
+		}
+		if f != nil {
+			for _, o := range f.Overloads {
+				if o.ReceiverKey == "list" || o.ReceiverKey == "list["+rf.Type+"]" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// HasEnum reports whether receiver is a known enum type.
+func (ix *Index) HasEnum(receiver string) bool {
+	return ix.enumFor(receiver) != nil
+}
+
+// EnumValues returns the number->name map for an enum type (by full name).
+func (ix *Index) EnumValues(enumFull string) map[int64]string {
+	e, ok := ix.enums[enumFull]
+	if !ok {
+		return nil
+	}
+	out := make(map[int64]string, len(e.Values))
+	for _, v := range e.Values {
+		out[int64(v.Number)] = v.Name
+	}
+	return out
+}
+
+// EnumShort returns the short name of an enum type (by full name).
+func (ix *Index) EnumShort(enumFull string) string {
+	if e, ok := ix.enums[enumFull]; ok {
+		return e.Short
+	}
+	return ""
+}
+
+// EnumFields returns the field->enum map for a message type (by full name).
+func (ix *Index) EnumFields(typeName string) map[string]string {
+	m := ix.messageFor(typeName)
+	if m == nil {
+		return nil
+	}
+	var out map[string]string
+	for _, f := range m.Fields {
+		if f.EnumType != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[f.Name] = f.EnumType
+		}
+	}
+	return out
+}
+
+// EnumValueCands returns the candidate values of an enum type (by short name).
+func (ix *Index) EnumValueCands(enumShort string) []Candidate {
+	if e := ix.enumFor(enumShort); e != nil {
+		return enumValueCands(e)
+	}
+	return nil
+}
+
+// MacroKeywords returns the function names of all registered macros.
+func (ix *Index) MacroKeywords() []string {
+	out := make([]string, 0, len(ix.macros))
+	for name := range ix.macros {
+		out = append(out, name)
+	}
+	return out
+}
+
+// FieldPresence returns the presence kinds recorded for a field of the given
+// message type (by full type name).
+func (ix *Index) FieldPresence(typeName, field string) PresenceKind {
+	if f, ok := ix.fields[typeName+"."+field]; ok {
+		return f.Presence
+	}
+	return 0
+}
+
+// --- native (Go struct) resolution ---------------------------------------------
 
 // resolveNative indexes the fields, presence kinds and nested message types of
 // a native Go struct reachable from the env's type provider, mirroring what
 // indexMessage does for descriptor-backed proto messages.
-func (ix *Index) resolveNative(receiverName, typeName string,
-	typeFields map[string][]Candidate, provider celtypes.Provider) {
-	ix.resolveNativeFields(receiverName, typeName, typeFields, provider, map[string]bool{}, map[string]reflect.Type{})
+func (ix *Index) resolveNative(typeName string, provider celtypes.Provider) {
+	ix.resolveNativeFields(typeName, provider, map[string]bool{}, map[string]reflect.Type{})
 }
 
-func (ix *Index) resolveNativeFields(receiverName, typeName string,
-	typeFields map[string][]Candidate, provider celtypes.Provider, visited map[string]bool, typeCache map[string]reflect.Type) {
+//nolint:gocyclo // native type resolution is inherently branching (nilability probes, recursion, type caching)
+func (ix *Index) resolveNativeFields(typeName string,
+	provider celtypes.Provider, visited map[string]bool, typeCache map[string]reflect.Type) {
 	fieldNames, ok := provider.FindStructFieldNames(typeName)
 	if !ok {
 		return
 	}
-	// Reuse the type's member list for every receiver of that type (so
-	// `r.One.Name` and `r.Two.Name` with the same child type both offer Name),
-	// while resolving a given type's members only once to avoid infinite
-	// cycles. Members are stored under the type identity too, so typed
-	// receivers like `(account)` and `[account][0]` resolve them.
-	if fields, seen := ix.typeMembers[typeName]; seen {
-		ix.objFields[receiverName] = fields
+	if _, seen := ix.messages[typeName]; seen {
 		return
 	}
 	if visited[typeName] {
@@ -380,36 +793,35 @@ func (ix *Index) resolveNativeFields(receiverName, typeName string,
 	}
 	celKinds := nativeFieldKinds(provider, typeName, structType)
 
-	fields := make([]Candidate, 0, len(fieldNames))
+	var fields []Field
 	for _, fname := range fieldNames {
-		fields = append(fields, Candidate{Name: fname, Kind: KindField})
 		ft, ok := provider.FindStructFieldType(typeName, fname)
 		if !ok || ft == nil {
 			continue
 		}
+		f := Field{TypeName: typeName, Name: fname}
+		if ft.Type != nil {
+			f.Type = ShortTypeName(ft.Type.TypeName())
+		}
 		if isNilableKind(celKinds[fname]) {
-			ix.addPresence(typeName, fname, PresenceGoNilable)
+			f.Presence = PresenceGoNilable
 		} else if structType == nil && ft.IsSet != nil {
-			// Fallback when the Go type can't be recovered: honor the provider's
-			// presence callback.
-			ix.addPresence(typeName, fname, PresenceGoNilable)
+			f.Presence = PresenceGoNilable
 		}
 		if ft.Type != nil && ft.Type.Kind() == celtypes.StructKind {
 			nested := ft.Type.TypeName()
-			if _, isProto := typeFields[nested]; !isProto {
-				ix.resolveNativeFields(fname, nested, typeFields, provider, visited, typeCache)
+			if ix.messageFor(nested) == nil {
+				ix.resolveNativeFields(nested, provider, visited, typeCache)
 			}
 		}
+		ix.fields[typeName+"."+fname] = &f
+		fields = append(fields, f)
+		ix.add(fname, KindField)
 	}
-	ix.typeMembers[typeName] = fields
-	// The CEL output type of a compiled receiver is the type's short name (e.g.
-	// "Account"), while the variable path resolves to the full alias; register
-	// both so a typed receiver like `(account)` or `[account][0]` finds the
-	// members too.
+	ix.messages[typeName] = &Message{FullName: typeName, Name: shortTypeName(typeName), Fields: fields}
 	if short := shortTypeName(typeName); short != typeName {
-		ix.typeMembers[short] = fields
+		ix.messages[short] = ix.messages[typeName]
 	}
-	ix.objFields[receiverName] = fields
 }
 
 // shortTypeName returns the final dot-separated component of a type name.
@@ -434,14 +846,9 @@ func nativeStructType(provider celtypes.Provider, typeName string) reflect.Type 
 	return rt
 }
 
-// nativeFieldKinds maps each CEL-visible field name (as the type provider
-// exposes it) to its Go kind, so presence can be derived from real nilability
-// (pointer, map, slice, interface, chan, func) rather than the provider's
-// presence callback. The provider may rename fields (e.g. a `cel`/`json`
-// struct tag, or a custom field-name handler), so the field each CEL name
-// selects is recovered from the provider's own field getter rather than
-// guessed from the Go field names — a name-set comparison cannot distinguish a
-// permutation of two fields.
+// nativeFieldKinds maps each CEL-visible field name to its Go kind, so presence
+// can be derived from real nilability rather than the provider's presence
+// callback.
 func nativeFieldKinds(provider celtypes.Provider, typeName string, structType reflect.Type) map[string]reflect.Kind {
 	out := map[string]reflect.Kind{}
 	if structType == nil {
@@ -463,21 +870,12 @@ func nativeFieldKinds(provider celtypes.Provider, typeName string, structType re
 	return out
 }
 
-// getterFieldKind determines which Go field a provider field getter reads and
-// returns that field's Go kind for nilability. Each top-level field is probed
-// with a non-zero value and the one that changes the getter's result is the
-// field it reads. For a value-embedded struct that field is the embedding
-// field, so the probe descends to the leaf subfield the getter actually reads
-// (e.g. a `*string` promoted through an embedded value struct) rather than
-// reporting the embedding field's Struct kind.
 func getterFieldKind(getter func(any) (any, error), structType reflect.Type) reflect.Kind {
 	for i := range structType.NumField() {
 		zero := reflect.New(structType)
 		zeroVal, zeroErr := getter(zero.Interface())
 		probe := reflect.New(structType)
 		f := probe.Elem().Field(i)
-		// An unexported (private) field cannot be probed: attempting to set it
-		// panics. Skip it; the provider does not expose private fields anyway.
 		if !f.CanSet() {
 			continue
 		}
@@ -490,11 +888,6 @@ func getterFieldKind(getter func(any) (any, error), structType reflect.Type) ref
 	return reflect.Invalid
 }
 
-// fieldLeafKind returns the nilability kind of the field the getter reads,
-// given that it reads top-level field i. A pointer or scalar field's own kind
-// is authoritative (a pointer is nilable). A value-embedded struct field is
-// descended into: the getter reads one promoted subfield, so each subfield is
-// probed in isolation and the first whose fill changes the getter is the leaf.
 func fieldLeafKind(getter func(any) (any, error), structType reflect.Type, i int) reflect.Kind {
 	ftype := structType.Field(i).Type
 	if ftype.Kind() != reflect.Struct {
@@ -523,17 +916,6 @@ func fieldLeafKind(getter func(any) (any, error), structType reflect.Type, i int
 	return reflect.Invalid
 }
 
-// setProbe writes a non-zero, detectable value into a settable field and
-// returns the nilable Go kind of the leaf field it filled (or reflect.Invalid
-// when nothing nilable was set). Container/pointer fields are made non-nil and
-// filled with a distinct value (not just a non-nil-but-empty container, which a
-// dereferencing getter cannot tell from a nil one). Structs are descended into
-// so a promoted field reached through an embedded struct or pointer (e.g.
-// Root embedding *Embedded with Embedded.Nick *string) becomes non-nil and
-// detectable; array fields stay zero and are skipped (they are not nilable, so
-// omitting them loses nothing). active tracks struct types being expanded so a
-// recursive native type (e.g. `Node{ Next *Node }`) is probed shallowly rather
-// than expanded forever.
 func setProbe(f reflect.Value) {
 	setProbeActive(f, map[reflect.Type]bool{})
 }
@@ -585,9 +967,6 @@ func setProbeActive(f reflect.Value, active map[reflect.Type]bool) reflect.Kind 
 	return reflect.Invalid
 }
 
-// probePointerKind fills a pointer field with a fresh value and descends into
-// its element, returning the leaf field's nilable kind (or the pointer kind
-// when no nilable subfield was reached).
 func probePointerKind(f reflect.Value, active map[reflect.Type]bool) reflect.Kind {
 	p := reflect.New(f.Type().Elem())
 	sub := setProbeActive(p.Elem(), active)
@@ -598,17 +977,9 @@ func probePointerKind(f reflect.Value, active map[reflect.Type]bool) reflect.Kin
 	return reflect.Pointer
 }
 
-// probeStructKind fills a struct field's nilable subfields (through embedded
-// structs/pointers) so a promoted field's getter returns a non-nil value after
-// probing the embedding field, letting the probe attribute it to the right
-// field. The returned kind is the leaf field's kind, not the embedding field's.
 func probeStructKind(f reflect.Value, active map[reflect.Type]bool) reflect.Kind {
 	t := f.Type()
 	if active[t] {
-		// Already expanding this type higher up the probe: a recursive
-		// reference (e.g. `Node.Next *Node`). Stop descending; the pointer
-		// that led here is still set non-nil by the Pointer case, which is all
-		// a nilability probe needs.
 		return reflect.Invalid
 	}
 	active[t] = true
@@ -634,10 +1005,8 @@ func isNilableKind(k reflect.Kind) bool {
 	return false
 }
 
-// FieldPresence returns the presence kinds recorded for a field of the given
-// message type (by full type name).
-func (ix *Index) FieldPresence(typeName, field string) PresenceKind {
-	return ix.optionalFields[typeName][field]
+func isGenericElem(t *celtypes.Type) bool {
+	return t == nil || t.Kind() == celtypes.DynKind || t.Kind() == celtypes.TypeParamKind
 }
 
 // ShortTypeName returns the final path component of a type name
@@ -674,284 +1043,11 @@ func FieldElemType(fd *descriptorpb.FieldDescriptorProto) string {
 		descriptorpb.FieldDescriptorProto_TYPE_UINT64,
 		descriptorpb.FieldDescriptorProto_TYPE_FIXED32,
 		descriptorpb.FieldDescriptorProto_TYPE_FIXED64:
-		// Unsigned proto scalars map to CEL's uint type, so repeated fields of
-		// them complete list<uint> member overloads rather than list<int>.
 		return "uint"
 	default:
 		return strings.ToLower(strings.TrimPrefix(fd.GetType().String(), "TYPE_"))
 	}
 }
-
-const typeString = "string"
-
-func (ix *Index) add(name string, kind Kind) {
-	if name == "" || !IsUserIdent(name) {
-		return
-	}
-	if ix.valid[name] {
-		return
-	}
-	ix.valid[name] = true
-	ix.candidates = append(ix.candidates, Candidate{Name: name, Kind: kind})
-}
-
-// addValid marks name as a known identifier without offering it as a misspell
-// or completion candidate. It is used for namespace qualifiers (e.g. `cel` and
-// proto package prefixes): they resolve as receivers of member access but are
-// not things a typo would be renamed to, so they must not crowd the misspell
-// suggestions.
-func (ix *Index) addValid(name string) {
-	if name == "" || !IsUserIdent(name) {
-		return
-	}
-	ix.valid[name] = true
-}
-
-// indexFunctions records every declared function and, for member functions
-// whose receiver is a list, maps its element type to the function name. This
-// drives member completion without hardcoding any function vocabulary.
-func (ix *Index) indexFunctions(env *cel.Env) {
-	for name, fd := range env.Functions() {
-		ix.add(name, KindFunction)
-		for _, o := range fd.OverloadDecls() {
-			if !o.IsMemberFunction() {
-				continue
-			}
-			args := o.ArgTypes()
-			if len(args) == 0 {
-				continue
-			}
-			ix.addMemberFn(args[0], name)
-		}
-	}
-}
-
-// addMemberFn records a member function under its receiver type. Non-list
-// receivers are keyed by type name. List receivers are keyed by element type
-// ("list[<elem>]") when the element is concrete, or by the generic "list" key
-// when the overload applies to any list (element is a type parameter or dyn).
-func (ix *Index) addMemberFn(recv *celtypes.Type, name string) {
-	if recv == nil {
-		return
-	}
-	key := ""
-	if recv.Kind() == celtypes.ListKind {
-		p := recv.Parameters()
-		if len(p) == 0 || isGenericElem(p[0]) {
-			key = "list"
-		} else {
-			// Key concrete element receivers by the short type name, matching
-			// the element key FnCands derives from FieldElemType for repeated
-			// message/enum fields (e.g. "list[Widget.Child]").
-			key = "list[" + ShortTypeName(celTypeName(p[0])) + "]"
-		}
-	} else {
-		key = recv.TypeName()
-	}
-	if key == "" || slicesContains(ix.memberFns[key], name) {
-		return
-	}
-	ix.memberFns[key] = append(ix.memberFns[key], name)
-}
-
-func slicesContains(ss []string, s string) bool {
-	for _, x := range ss {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
-
-func isGenericElem(t *celtypes.Type) bool {
-	return t == nil || t.Kind() == celtypes.DynKind || t.Kind() == celtypes.TypeParamKind
-}
-
-func celTypeName(t *celtypes.Type) string {
-	return t.TypeName()
-}
-
-// Candidates returns the top-level candidate set (variables, functions,
-// macros, enum types and values).
-func (ix *Index) Candidates() []Candidate { return ix.candidates }
-
-// Valid reports whether name is a known top-level identifier.
-func (ix *Index) Valid(name string) bool { return ix.valid[name] }
-
-// MemberCandidates returns the members of an identifier, if it is a known
-// receiver (enum type, object field chain, or function-bearing type).
-func (ix *Index) MemberCandidates(receiver string) (MemberKind, []Candidate) {
-	if variants, ok := ix.enumValueCands[receiver]; ok {
-		return MemberEnumValue, variants
-	}
-	if fields, ok := ix.objFields[receiver]; ok {
-		return MemberObjField, fields
-	}
-	if fn := ix.FnCands(receiver); len(fn) > 0 {
-		return MemberFunction, fn
-	}
-	return MemberNone, nil
-}
-
-// TypeMembers returns the member candidates of a message type, keyed by its
-// full type name (e.g. "Person" or "collision.First"), or nil when the type is
-// not indexed.
-func (ix *Index) TypeMembers(typeName string) []Candidate {
-	if fields, ok := ix.typeMembers[typeName]; ok {
-		return fields
-	}
-	return nil
-}
-
-// MemberCandidatesPath resolves the members of a possibly dotted receiver
-// path (e.g. "a.child") from the base variable's type, so that two receivers
-// that happen to share a bare field name (a.child vs b.child) resolve to their
-// own types' fields rather than colliding. It falls back to MemberCandidates
-// for bare receivers.
-func (ix *Index) MemberCandidatesPath(receiver string) (MemberKind, []Candidate) {
-	if kind, cands := ix.MemberCandidates(receiver); kind != MemberNone {
-		return kind, cands
-	}
-	parts := strings.Split(receiver, ".")
-	if len(parts) < 2 {
-		return MemberNone, nil
-	}
-	cur, ok := ix.varTypes[parts[0]]
-	if !ok {
-		// Not a variable-typed chain (e.g. a repeated/string field receiver);
-		// fall back to the last segment.
-		return ix.MemberCandidates(parts[len(parts)-1])
-	}
-	for _, field := range parts[1:] {
-		child, ok := ix.fieldTypes[cur][field]
-		if !ok {
-			// The base is a known typed receiver and this field is not a nested
-			// message, so it is a scalar/list leaf with no members. Do not
-			// borrow object fields from a same-named field of an unrelated type
-			// (e.g. `a.child` string must not offer `b.child`'s `name`).
-			return MemberNone, nil
-		}
-		cur = child
-	}
-	if fields, ok := ix.typeMembers[cur]; ok {
-		return MemberObjField, fields
-	}
-	return ix.MemberCandidates(parts[len(parts)-1])
-}
-
-// ReceiverTypeName resolves a possibly dotted receiver path (e.g. "a.child")
-// to the full type name of its last element, by walking the field-type index
-// from the base variable's type. It returns "" when the path can't be resolved.
-func (ix *Index) ReceiverTypeName(receiver string) string {
-	parts := strings.Split(receiver, ".")
-	cur, ok := ix.varTypes[parts[0]]
-	if !ok {
-		return ""
-	}
-	for _, field := range parts[1:] {
-		child, ok := ix.fieldTypes[cur][field]
-		if !ok {
-			return ""
-		}
-		cur = child
-	}
-	return cur
-}
-
-// ChainTypeName resolves baseType followed by the dotted field chain to the
-// final type name by walking the field-type index, so a receiver rooted at a
-// locally bound variable (which is not in the global variable index) can be
-// typed the same way ReceiverTypeName types one rooted at a global. It returns
-// "" when any step of the chain is missing.
-func (ix *Index) ChainTypeName(baseType string, chain []string) string {
-	cur := baseType
-	for _, field := range chain {
-		child, ok := ix.fieldTypes[cur][field]
-		if !ok {
-			return ""
-		}
-		cur = child
-	}
-	return cur
-}
-
-// ReceiverElem returns the element type of a repeated-field or string-field
-// receiver, if any, used to scope member-function completions.
-func (ix *Index) ReceiverElem(receiver string) string {
-	if elem, ok := ix.listElem[receiver]; ok {
-		return elem
-	}
-	if ix.strFields[receiver] {
-		return typeString
-	}
-	return ""
-}
-
-func (ix *Index) memberFnCands(key string, isList bool) []Candidate {
-	var names []string
-	if isList {
-		names = append(names, ix.memberFns["list"]...)
-		names = append(names, ix.memberFns[key]...)
-		names = append(names, ix.receiverMacros...)
-	} else {
-		names = append(names, ix.memberFns[key]...)
-	}
-	return functionCands(names)
-}
-
-func functionCands(names ...[]string) []Candidate {
-	var out []Candidate
-	for _, ns := range names {
-		for _, name := range ns {
-			out = append(out, Candidate{Name: name, Kind: KindFunction})
-		}
-	}
-	return out
-}
-
-// FnCands returns the member functions applicable to a receiver.
-func (ix *Index) FnCands(receiver string) []Candidate {
-	if elem, ok := ix.listElem[receiver]; ok {
-		return ix.memberFnCands("list["+elem+"]", true)
-	}
-	if ix.strFields[receiver] {
-		return ix.memberFnCands(typeString, false)
-	}
-	return nil
-}
-
-// MemberFunction reports whether receiver declares a member function named
-// name (e.g. whether `w.rename` is a call to a declared member function rather
-// than an unknown field of `w`). It resolves the receiver's type and looks up
-// its member functions, not just its fields.
-func (ix *Index) MemberFunction(receiver, name string) bool {
-	if t := ix.ReceiverTypeName(receiver); t != "" {
-		return slices.Contains(ix.memberFns[t], name)
-	}
-	return false
-}
-
-// HasEnum reports whether receiver is a known enum type.
-func (ix *Index) HasEnum(receiver string) bool {
-	_, ok := ix.enumValueCands[receiver]
-	return ok
-}
-
-// EnumValues returns the number->name map for an enum type (by full name).
-func (ix *Index) EnumValues(enumFull string) map[int64]string { return ix.enumValues[enumFull] }
-
-// EnumShort returns the short name of an enum type (by full name).
-func (ix *Index) EnumShort(enumFull string) string { return ix.enumShort[enumFull] }
-
-// EnumFields returns the field->enum map for a message type (by full name).
-func (ix *Index) EnumFields(typeName string) map[string]string { return ix.enumFields[typeName] }
-
-// EnumValueCands returns the candidate values of an enum type (by short name).
-func (ix *Index) EnumValueCands(enumShort string) []Candidate { return ix.enumValueCands[enumShort] }
-
-// MacroKeywords returns the function names of all registered macros, used to
-// detect macro typos in compile-error dedup.
-func (ix *Index) MacroKeywords() []string { return ix.macroKeywords }
 
 // IsUserIdent reports whether name starts with a letter (a user-facing
 // identifier rather than a keyword or builtin).
@@ -961,4 +1057,290 @@ func IsUserIdent(name string) bool {
 	}
 	c := name[0]
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// qualify joins a dotted prefix and a name, stripping a leading dot so an empty
+// package yields an unqualified name.
+func qualify(prefix, name string) string {
+	return strings.TrimPrefix(prefix+"."+name, ".")
+}
+
+// Descriptor location path element numbers used in SourceCodeInfo paths:
+// FileDescriptorProto.enum_type=5 and message_type=4; DescriptorProto.enum_type=4,
+// nested_type=3 and field=2; EnumDescriptorProto.value=2.
+const (
+	fileEnumType    int32 = 5
+	fileMessageType int32 = 4
+	msgEnumType     int32 = 4
+	msgNestedType   int32 = 3
+	enumValueField  int32 = 2
+	msgField        int32 = 2
+)
+
+func appendPath(p []int32, extra ...int32) []int32 {
+	out := make([]int32, 0, len(p)+len(extra))
+	out = append(out, p...)
+	return append(out, extra...)
+}
+
+func matchLocation(locations []*descriptorpb.SourceCodeInfo_Location, path []int32) *descriptorpb.SourceCodeInfo_Location {
+	for _, loc := range locations {
+		p := loc.GetPath()
+		if slices.Equal(p, path) {
+			return loc
+		}
+	}
+	return nil
+}
+
+func fieldComment(loc *descriptorpb.SourceCodeInfo_Location) string {
+	if c := strings.TrimSpace(loc.GetLeadingComments()); c != "" {
+		return firstLine(c)
+	}
+	return firstLine(strings.TrimSpace(loc.GetTrailingComments()))
+}
+
+func firstLine(s string) string {
+	before, _, _ := strings.Cut(s, "\n")
+	return before
+}
+
+// --- per-kind structs and read-only getters -----------------------------------
+
+// DynTypeName is the display name of CEL's dynamic type.
+const DynTypeName = "dyn"
+
+// typeString is the CEL display name of the string type.
+const typeString = "string"
+
+// Variable documents a top-level environment variable.
+type Variable struct {
+	Name string
+	Type string
+	Desc string
+}
+
+// Overload documents one overload of a function: its receiver (empty for a free
+// function), argument types, and result type. ReceiverElem is the element type
+// of a list receiver (used to scope member-function documentation) and
+// ReceiverKey the internal key the member-function resolver matches a receiver
+// against ("list[<elem>]", "list", or the receiver's type name).
+type Overload struct {
+	ReceiverType string
+	ReceiverElem string
+	ReceiverKey  string
+	ArgTypes     []string
+	ResultType   string
+}
+
+// Function documents a top-level or member function.
+type Function struct {
+	Name      string
+	Overloads []Overload
+	Desc      string
+}
+
+// Macro documents a macro (a name that expands to another expression).
+// ReceiverStyle reports whether the macro is used as a method (receiver) call.
+type Macro struct {
+	Name          string
+	Desc          string
+	ReceiverStyle bool
+}
+
+// EnumValue documents one value of an enum. EnumShort is the enum's unqualified
+// name, used to render the value's signature.
+type EnumValue struct {
+	Name      string
+	Number    int32
+	EnumShort string
+	Desc      string
+}
+
+// Enum documents an enum type. Name is the fully-qualified name (e.g.
+// "pkg.Box.State") and Short the final component (e.g. "State").
+type Enum struct {
+	Name   string
+	Short  string
+	Values []EnumValue
+	Desc   string
+}
+
+// Field documents one field of a message. TypeName is the fully-qualified name
+// of the enclosing message, Type the field's CEL type (its element type for a
+// repeated field), More whether the message declares other fields besides this
+// one, Presence why the field may be absent (for has() analysis), and EnumType
+// the fully-qualified enum type when the field is enum-typed.
+type Field struct {
+	TypeName string
+	Name     string
+	Type     string
+	Repeated bool
+	More     bool
+	Desc     string
+	Presence PresenceKind
+	EnumType string
+}
+
+// Message documents a message type and its fields.
+type Message struct {
+	FullName string
+	Name     string
+	Fields   []Field
+}
+
+// Variables returns the environment's top-level variables.
+func (ix *Index) Variables() []Variable {
+	out := make([]Variable, 0, len(ix.variables))
+	for _, v := range ix.variables {
+		out = append(out, *v)
+	}
+	return out
+}
+
+// Variable returns the variable named name.
+func (ix *Index) Variable(name string) (Variable, bool) {
+	v, ok := ix.variables[name]
+	if !ok {
+		return Variable{}, false
+	}
+	return *v, true
+}
+
+// Functions returns the environment's functions (free and member).
+func (ix *Index) Functions() []Function {
+	out := make([]Function, 0, len(ix.functions))
+	for _, f := range ix.functions {
+		out = append(out, *f)
+	}
+	return out
+}
+
+// Function returns the function named name.
+func (ix *Index) Function(name string) (Function, bool) {
+	f, ok := ix.functions[name]
+	if !ok {
+		return Function{}, false
+	}
+	return *f, true
+}
+
+// Macros returns the environment's macros, sorted by name.
+func (ix *Index) Macros() []Macro {
+	ms := make([]Macro, 0, len(ix.macros))
+	for _, m := range ix.macros {
+		ms = append(ms, *m)
+	}
+	slices.SortFunc(ms, func(a, b Macro) int { return strings.Compare(a.Name, b.Name) })
+	return ms
+}
+
+// Macro returns the macro named name.
+func (ix *Index) Macro(name string) (Macro, bool) {
+	m, ok := ix.macros[name]
+	if !ok {
+		return Macro{}, false
+	}
+	return *m, true
+}
+
+// Enums returns the environment's enum types.
+func (ix *Index) Enums() []Enum {
+	out := make([]Enum, 0, len(ix.enums))
+	for _, e := range ix.enums {
+		out = append(out, *e)
+	}
+	return out
+}
+
+// Enum returns the enum named name (matched by fully-qualified or short name).
+func (ix *Index) Enum(name string) (Enum, bool) {
+	e, ok := ix.enums[name]
+	if !ok {
+		return Enum{}, false
+	}
+	return *e, true
+}
+
+// AllEnumValues returns every enum value across all enums.
+func (ix *Index) AllEnumValues() []EnumValue {
+	out := make([]EnumValue, 0, len(ix.enumValues))
+	for _, v := range ix.enumValues {
+		out = append(out, *v)
+	}
+	return out
+}
+
+// EnumValue returns the enum value named name.
+func (ix *Index) EnumValue(name string) (EnumValue, bool) {
+	v := ix.enumValueByName(name)
+	if v == nil {
+		return EnumValue{}, false
+	}
+	return *v, true
+}
+
+// Fields returns every message field across all messages.
+func (ix *Index) Fields() []Field {
+	out := make([]Field, 0, len(ix.fields))
+	for _, f := range ix.fields {
+		out = append(out, *f)
+	}
+	return out
+}
+
+// Field returns the field named name (matched by bare name).
+func (ix *Index) Field(name string) (Field, bool) {
+	f := ix.fieldByName(name)
+	if f == nil {
+		return Field{}, false
+	}
+	return *f, true
+}
+
+// FieldFor returns the field named name of the message type typeName,
+// disambiguating fields that share a bare name across different messages.
+func (ix *Index) FieldFor(typeName, name string) (Field, bool) {
+	if typeName == "" {
+		return Field{}, false
+	}
+	f, ok := ix.fields[typeName+"."+name]
+	if !ok {
+		return Field{}, false
+	}
+	return *f, true
+}
+
+// Messages returns the environment's message types with their fields.
+func (ix *Index) Messages() []Message {
+	out := make([]Message, 0, len(ix.messages))
+	for _, m := range ix.messages {
+		out = append(out, *m)
+	}
+	return out
+}
+
+// TypeName renders a CEL type as a display string (e.g. "[]int",
+// "map[string]int", "dyn"). It is used to build the Type fields of the index
+// and to display types elsewhere.
+func TypeName(t *celtypes.Type) string {
+	if t == nil {
+		return DynTypeName
+	}
+	switch t.Kind() {
+	case celtypes.ListKind:
+		if p := t.Parameters(); len(p) > 0 {
+			return fmt.Sprintf("[]%s", TypeName(p[0]))
+		}
+		return "[]any"
+	case celtypes.MapKind:
+		if p := t.Parameters(); len(p) > 1 {
+			return fmt.Sprintf("map[%s]%s", TypeName(p[0]), TypeName(p[1]))
+		}
+		return "map"
+	case celtypes.DynKind, celtypes.AnyKind, celtypes.TypeParamKind:
+		return t.DeclaredTypeName()
+	default:
+		return ShortTypeName(t.TypeName())
+	}
 }

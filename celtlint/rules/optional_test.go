@@ -108,7 +108,7 @@ func opDescriptorSet() *descriptorpb.FileDescriptorSet {
 }
 
 // opEnv builds a CEL environment registering the descriptor set and declaring
-// Person-, Person-, and Legacy-typed variables.
+// two Person-typed variables (p, q) and one Legacy-typed variable (l).
 func opEnv(t *testing.T) *cel.Env {
 	t.Helper()
 	env, err := cel.NewEnv(

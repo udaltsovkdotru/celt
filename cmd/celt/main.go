@@ -93,7 +93,7 @@ type lintArgs struct {
 	fix             bool
 }
 
-// parseLintFlags parses the `celt lint` flags. It returns a nil args with a
+// parseLintFlags parses the `celt lint` flags, returning a nil *lintArgs and a
 // non-zero exit code when parsing fails or a required flag is missing.
 func parseLintFlags(args []string) (la *lintArgs, code int) {
 	fs := flag.NewFlagSet("lint", flag.ContinueOnError)
@@ -203,7 +203,7 @@ func renderSummary(results []celtlint.LintedSource, prog string) {
 	fmt.Fprintln(os.Stderr, celtlint.Summary(stats, prog))
 }
 
-// boolToExit maps an error-severity-present flag to the process exit code.
+// boolToExit maps whether an error-severity finding was seen to the exit code.
 func boolToExit(hadError bool) int {
 	if hadError {
 		return 1

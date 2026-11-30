@@ -3,7 +3,7 @@ module github.com/udaltsovkdotru/celt
 go 1.27.0
 
 require (
-	cel.dev/cel-go v0.33.2
+	cel.dev/cel-go v0.33.4
 	github.com/fatih/color v1.19.0
 	github.com/nobuyuki/srcspan v0.7.0
 	go.lsp.dev/jsonrpc2 v0.10.0

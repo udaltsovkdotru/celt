@@ -6,6 +6,7 @@ import (
 	celast "cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/parser"
 
+	"github.com/udaltsovkdotru/celt/celtindex"
 	"github.com/udaltsovkdotru/celt/celtsource"
 )
 
@@ -74,8 +75,8 @@ func macroCallFor(checked *celast.AST, ro []int, content string, env *cel.Env, i
 	}
 	start, end := macroSpan(content, name, paren)
 	expansion, reparsedType := macroExpansion(checked, content, ro, env, id, start, end)
-	resultType := celTypeName(checked.GetType(id))
-	if resultType == dynTypeName && reparsedType != "" {
+	resultType := celtindex.TypeName(checked.GetType(id))
+	if resultType == celtindex.DynTypeName && reparsedType != "" {
 		resultType = reparsedType
 	}
 	return &MacroCall{
@@ -218,10 +219,9 @@ func macroExpansion(checked *celast.AST, content string, _ []int, env *cel.Env, 
 
 // reparseMacroExpansion re-expands a macro whose node was consumed by an
 // enclosing macro. The full call is rebuilt from the original macro-call node
-// (keeping a receiver macro's receiver, e.g.
-// `recv.some_receiver_macro(...)`, so it re-parses as a standalone
-// expression) and re-compiled with the env to regenerate the
-// expansion.
+// (keeping a receiver macro's receiver, e.g. `recv.some_receiver_macro(...)`,
+// so it re-parses as a standalone expression) and re-compiled with the env to
+// regenerate the expansion.
 func reparseMacroExpansion(checked *celast.AST, content string, env *cel.Env, id int64, start, end int) (expansion, reparsedType string) {
 	callText := ""
 	if original, ok := checked.SourceInfo().GetMacroCall(id); ok {
@@ -244,7 +244,7 @@ func reparseMacroExpansion(checked *celast.AST, content string, env *cel.Env, id
 		return "", ""
 	}
 	if s, handled := unparseExpansion(root, ast.NativeRep()); handled {
-		return s, celTypeName(ast.OutputType())
+		return s, celtindex.TypeName(ast.OutputType())
 	}
 	return "", ""
 }

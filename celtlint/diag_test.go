@@ -5,8 +5,7 @@ import (
 )
 
 // fdSetColor temporarily overrides the package Color flag and restores it when
-// the test finishes, so tests run in isolation from any other test that toggles
-// color output.
+// the test finishes, isolating it from other tests that toggle color output.
 func fdSetColor(t *testing.T, v bool) {
 	t.Helper()
 	old := Color

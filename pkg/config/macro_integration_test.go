@@ -7,6 +7,7 @@ import (
 	"cel.dev/cel-go/cel"
 
 	"github.com/udaltsovkdotru/celt/celtlint"
+	"github.com/udaltsovkdotru/celt/celtls"
 	"github.com/udaltsovkdotru/celt/pkg/config"
 )
 
@@ -116,7 +117,7 @@ func TestBuiltinMacroHoverExpansionIndependentOfCustomMacros(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := a.Hover(src, 0, strings.Index(src, "exists"))
+			got := celtls.Hover(a, src, 0, strings.Index(src, "exists"))
 			// Macro tracking must work for builtin macros regardless of any
 			// custom macros. A comprehension macro (exists/all/map/filter) is
 			// rendered as its own call (as-is), so the hover shows the macro

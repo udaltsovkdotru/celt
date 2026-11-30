@@ -15,8 +15,11 @@ import (
 	"go.lsp.dev/protocol"
 	"go.lsp.dev/uri"
 
+	"cel.dev/cel-go/cel"
+
 	"github.com/udaltsovkdotru/celt/celtfmt"
 	"github.com/udaltsovkdotru/celt/celtfmt/rules"
+	"github.com/udaltsovkdotru/celt/celtindex"
 	"github.com/udaltsovkdotru/celt/celtsource"
 
 	"github.com/udaltsovkdotru/celt/celtlint"
@@ -46,8 +49,10 @@ func (c *stdioConn) Close() error                { return c.in.Close() }
 
 type handler func(ctx context.Context, reply jsonrpc2.Replier, params json.RawMessage) error
 
+// Option configures a Server at construction time.
 type Option func(*Server)
 
+// WithFormatConfig sets the celtfmt.Config used for formatting requests.
 func WithFormatConfig(cfg celtfmt.Config) Option {
 	return func(s *Server) { s.fmtCfg = cfg }
 }
@@ -70,6 +75,9 @@ func WithAnalyzerBuilder(b AnalyzerBuilder) Option {
 	return func(s *Server) { s.builder = b }
 }
 
+// Server is the LSP server: it dispatches JSON-RPC requests from the client,
+// drives the analyzer, and converts findings into diagnostics, code actions,
+// hover and completion responses.
 type Server struct {
 	analyzer    Analyzer
 	builder     AnalyzerBuilder
@@ -87,14 +95,21 @@ type Server struct {
 }
 
 // Analyzer is the analysis backend the LSP server drives for diagnostics,
-// hover and completion. Defining it as an interface decouples the transport
-// layer from a specific engine and keeps the server testable with a fake.
+// completion and hover. Defining it as an interface decouples the transport
+// layer from a specific engine and keeps the server testable with a fake. It
+// also exposes what hover needs (the environment and index) so hover can live
+// in this package rather than the linter.
 type Analyzer interface {
 	Analyze(path, content string) []celtlint.Finding
-	Hover(content string, line, char int) string
-	Completion(content string, line, char int) []celtlint.CompletionItem
+	Completion(content string, line, char int) []celtindex.CompletionItem
+	Env() *cel.Env
+	TrackEnv() *cel.Env
+	Index() *celtindex.Index
+	FormatConfig() celtfmt.Config
 }
 
+// New returns a Server backed by the given analyzer, configured with the
+// supplied options.
 func New(analyzer Analyzer, opts ...Option) *Server {
 	s := &Server{
 		analyzer: analyzer,
@@ -123,6 +138,8 @@ func WithName(name string) Option {
 	return func(s *Server) { s.name = name }
 }
 
+// Register adds a handler for a JSON-RPC method not covered by the built-in
+// dispatch table.
 func (s *Server) Register(method string, h handler) { s.extra[method] = h }
 
 func (s *Server) Run() error {
@@ -404,16 +421,8 @@ func (s *Server) codeAction(ctx context.Context, reply jsonrpc2.Replier, params 
 		}
 		actions = filtered
 	}
-	// A client that did not declare code-action literal support cannot
-	// represent a workspace edit. Per the protocol it falls back to commands,
-	// so return executable commands (each carrying the edit to apply) instead
-	// of literal actions whose edit was stripped (which the client could not
-	// apply). The command also carries the document version and open generation
-	// the action's edit ranges were computed against, so executeCommand can
-	// reject the action once the document has moved on instead of applying
-	// stale offsets. Edit-bearing commands are offered only when the client can
-	// apply them (workspace/applyEdit); command-only actions carry their own
-	// editor command and are returned regardless.
+	// A client without code-action literal support cannot represent a
+	// workspace edit, so fall back to executable commands. See legacyCommands.
 	if !s.clientCodeActionLiterals() {
 		return reply(ctx, s.legacyCommands(actCtx, actions), nil)
 	}
@@ -506,12 +515,11 @@ func commandName(ca *protocol.CodeAction) string {
 // executeCommand applies a celt.<action> command by asking the client to apply
 // the workspace edit it carries (arguments [uri, version, generation,
 // workspaceEdit]). When the client declares documentChanges support the edit
-// is sent as a
-// versioned text-document edit, and the command's response reports whether the
-// client applied or declined it rather than claiming unconditional success. An
-// action whose captured version or open generation no longer matches the
-// document (the document changed, or was closed and reopened, after the
-// action's offsets were computed) is rejected up front.
+// is sent as a versioned text-document edit, and the command's response reports
+// whether the client applied or declined it rather than claiming unconditional
+// success. An action whose captured version or open generation no longer
+// matches the document (the document changed, or was closed and reopened,
+// after the action's offsets were computed) is rejected up front.
 func (s *Server) executeCommand(ctx context.Context, reply jsonrpc2.Replier, params json.RawMessage) error {
 	var p protocol.ExecuteCommandParams
 	if err := json.Unmarshal(params, &p); err != nil {
@@ -698,7 +706,7 @@ func (s *Server) hover(ctx context.Context, reply jsonrpc2.Replier, params json.
 	if !ok {
 		return reply(ctx, nil, nil)
 	}
-	value := s.analyzer.Hover(content, int(p.Position.Line), int(p.Position.Character))
+	value := Hover(s.analyzer, content, int(p.Position.Line), int(p.Position.Character))
 	if value == "" {
 		return reply(ctx, nil, nil)
 	}
@@ -727,14 +735,14 @@ func (s *Server) completion(ctx context.Context, reply jsonrpc2.Replier, params 
 	items := s.analyzer.Completion(content, int(p.Position.Line), int(p.Position.Character))
 	snippets := s.clientSnippets()
 	out := make([]protocol.CompletionItem, 0, len(items))
-	for _, it := range items {
+	for i := range items {
+		it := &items[i]
 		ci := protocol.CompletionItem{
 			Label: it.Label,
 			Kind:  completionKind(it.Kind),
 		}
-		if it.InsertText != "" {
-			insert := it.InsertText
-			if it.InsertTextFormat == celtlint.InsertTextFormatSnippet {
+		if insert, snippet := completionInsertText(it); insert != "" {
+			if snippet {
 				if snippets {
 					ci.InsertTextFormat = protocol.InsertTextFormatSnippet
 				} else {
@@ -747,8 +755,7 @@ func (s *Server) completion(ctx context.Context, reply jsonrpc2.Replier, params 
 			ci.InsertText = insert
 		}
 
-		if it.Documentation != "" {
-			doc := it.Documentation
+		if doc := completionDoc(s.analyzer.Index(), it); doc != "" {
 			kind := protocol.Markdown
 			if !s.completionDocMarkdown() {
 				doc = markdownToPlaintext(doc)
@@ -799,25 +806,28 @@ func codeActionKindMatch(only []protocol.CodeActionKind, kind protocol.CodeActio
 	return false
 }
 
-func completionKind(kind string) protocol.CompletionItemKind {
+func completionKind(kind celtindex.Kind) protocol.CompletionItemKind {
 	switch kind {
-	case celtlint.CompletionKindField:
+	case celtindex.KindField:
 		return protocol.CompletionItemKindField
-	case celtlint.CompletionKindFunction:
+	case celtindex.KindFunction:
 		return protocol.CompletionItemKindFunction
-	case celtlint.CompletionKindVariable:
+	case celtindex.KindVariable:
 		return protocol.CompletionItemKindVariable
-	case celtlint.CompletionKindMacro:
+	case celtindex.KindMacro:
 		return protocol.CompletionItemKindKeyword
-	case celtlint.CompletionKindEnum:
+	case celtindex.KindEnum:
 		return protocol.CompletionItemKindEnum
-	case celtlint.CompletionKindValue:
+	case celtindex.KindValue:
 		return protocol.CompletionItemKindEnumMember
 	default:
 		return protocol.CompletionItemKindText
 	}
 }
 
+// DocFormat formats content per the client's formatting options, layered over
+// the given celtfmt config. It returns a single full-document TextEdit, or nil
+// when the content is already formatted.
 func DocFormat(content string, opts protocol.FormattingOptions, cfg celtfmt.Config) (*protocol.TextEdit, error) {
 	var indent string
 	switch {
@@ -894,6 +904,8 @@ func (o indentOverride) Raw(name string) ([]byte, bool) {
 	return nil, false
 }
 
+// FullDocRange returns a range covering the whole document, accounting for
+// LSP line endings (\n, \r and \r\n).
 func FullDocRange(content string) protocol.Range {
 	// Count LSP line breaks: \n, \r, or \r\n each end a line. The end position
 	// is the start of the line after the last break, so its line index equals

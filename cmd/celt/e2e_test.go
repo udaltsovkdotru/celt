@@ -14,7 +14,7 @@ import (
 
 // e2eConfig is a representative .celt.yml exercising the declarative env
 // section (variables, a function and a macro) together with lint and fmt
-// sections. It is used by the lint and format e2e tests below.
+// sections. It is used by the lint and format e2e tests.
 const e2eConfig = `env:
   variables:
     - name: foo
@@ -127,7 +127,7 @@ func e2eWriteFile(t *testing.T, path, content string) {
 	}
 }
 
-// e2eTestLintClean verifies that a valid .cel file against a valid env
+// TestE2ELintClean verifies that a valid .cel file against a valid env
 // produces a clean run (exit 0) and prints the finished summary.
 func TestE2ELintClean(t *testing.T) {
 	bin := e2eBinary(t)
@@ -144,7 +144,7 @@ func TestE2ELintClean(t *testing.T) {
 	}
 }
 
-// e2eTestLintFinding verifies that a misspelled identifier is reported: the
+// TestE2ELintFinding verifies that a misspelled identifier is reported: the
 // process exits non-zero and the diagnostic names the offending token and file.
 func TestE2ELintFinding(t *testing.T) {
 	bin := e2eBinary(t)
@@ -164,7 +164,7 @@ func TestE2ELintFinding(t *testing.T) {
 	}
 }
 
-// e2eTestLintMalformed verifies that a malformed .cel file surfaces a compile
+// TestE2ELintMalformed verifies that a malformed .cel file surfaces a compile
 // error: non-zero exit and the offending file is named, without panicking.
 func TestE2ELintMalformed(t *testing.T) {
 	bin := e2eBinary(t)
@@ -184,7 +184,7 @@ func TestE2ELintMalformed(t *testing.T) {
 	}
 }
 
-// e2eTestLintFix verifies that `lint --fix` rewrites the source on disk to the
+// TestE2ELintFix verifies that `lint --fix` rewrites the source on disk to the
 // corrected content (misspelled identifier replaced) and exits 0.
 func TestE2ELintFix(t *testing.T) {
 	bin := e2eBinary(t)
@@ -206,7 +206,7 @@ func TestE2ELintFix(t *testing.T) {
 	}
 }
 
-// e2eTestLintFixPartial verifies that `lint --fix` applies the fixable
+// TestE2ELintFixPartial verifies that `lint --fix` applies the fixable
 // misspelling but still exits non-zero when an unfixable error remains after
 // fixing.
 func TestE2ELintFixPartial(t *testing.T) {
@@ -287,7 +287,7 @@ func TestE2EFormatCheckStdin(t *testing.T) {
 	}
 }
 
-// e2eTestFormatCheck verifies the `format --check` contract: exit 0 for a
+// TestE2EFormatCheck verifies the `format --check` contract: exit 0 for a
 // formatted file, exit 1 for an unformatted one.
 func TestE2EFormatCheck(t *testing.T) {
 	bin := e2eBinary(t)
@@ -308,7 +308,7 @@ func TestE2EFormatCheck(t *testing.T) {
 	}
 }
 
-// e2eTestFormatPrint verifies the default (stdout) mode prints the formatted
+// TestE2EFormatPrint verifies the default (stdout) mode prints the formatted
 // expression without modifying the file on disk.
 func TestE2EFormatPrint(t *testing.T) {
 	bin := e2eBinary(t)
@@ -333,8 +333,8 @@ func TestE2EFormatPrint(t *testing.T) {
 	}
 }
 
-// e2eTestMissingConfig verifies the tool's contract that a missing .celt.yml is
-// not an error: lint falls back to defaults and clean sources still pass.
+// TestE2EMissingConfig verifies the tool's contract that a missing .celt.yml
+// is not an error: lint falls back to defaults and clean sources still pass.
 func TestE2EMissingConfig(t *testing.T) {
 	bin := e2eBinary(t)
 	proj := t.TempDir()
@@ -346,7 +346,7 @@ func TestE2EMissingConfig(t *testing.T) {
 	}
 }
 
-// e2eTestBadConfig verifies that an invalid .celt.yml (here, a variable
+// TestE2EBadConfig verifies that an invalid .celt.yml (here, a variable
 // missing its type) is handled gracefully: non-zero exit, an explanatory
 // config error on stderr, and no panic.
 func TestE2EBadConfig(t *testing.T) {

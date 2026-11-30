@@ -11,7 +11,7 @@ import (
 	"github.com/udaltsovkdotru/celt/celtlint"
 )
 
-// lnHasMacro is the built-in CEL presence-test macro name used to assert that
+// lnHasMacro is the built-in CEL `has` macro, used to assert that
 // ParseUnexpanded keeps macro calls in their unexpanded form.
 const lnHasMacro = "has"
 
@@ -187,8 +187,8 @@ func TestCompileFindingsNoMatchingOverload(t *testing.T) {
 	}
 }
 
-// TestCompileFindingsSortedByLocation verifies multiple compile errors are
-// reported in source order.
+// TestCompileFindingsSortedByLocationMulti verifies multiple compile errors
+// are reported in source order.
 func TestCompileFindingsSortedByLocationMulti(t *testing.T) {
 	env := coEnv(t)
 	fs := coCheck(t, env, "foo + bar")

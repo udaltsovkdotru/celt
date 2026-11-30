@@ -519,7 +519,6 @@ func TestFormatCallArgsPackOnSharedLine(t *testing.T) {
 // holds for every comparison operator.
 func TestComparisonStaysOnSingleLine(t *testing.T) {
 	for _, op := range []string{"==", "!=", "<", "<=", ">", ">="} {
-		op := op
 		t.Run(op, func(t *testing.T) {
 			left := "rule.some_object.some_long_field_name.some_value"
 			right := `"some-text-value"`
