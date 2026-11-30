@@ -34,7 +34,7 @@ func renderSymbol(sym any, receiverElem string) string {
 	case *celtindex.Function:
 		return renderFunction(*s, receiverElem)
 	case *celtindex.Macro:
-		return renderMacro(*s)
+		return renderMacro(s)
 	case *celtindex.Enum:
 		return renderEnum(*s)
 	case *celtindex.EnumValue:

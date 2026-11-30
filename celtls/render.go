@@ -19,7 +19,7 @@ import (
 // is not a documented identifier.
 func LookupDoc(ix *celtindex.Index, name, receiverElem string) string {
 	if m, ok := ix.Macro(name); ok {
-		return renderMacro(m)
+		return renderMacro(&m)
 	}
 	if f, ok := ix.Function(name); ok {
 		return renderFunction(f, receiverElem)
@@ -50,7 +50,23 @@ func renderFunction(f celtindex.Function, receiverElem string) string {
 	for i := range overloads {
 		sigs = append(sigs, overloadSignature(&overloads[i], f.Name))
 	}
-	return codeBlock(strings.Join(sigs, "\n"), f.Desc)
+	return codeBlock(strings.Join(sigs, "\n"), f.Desc) + renderExamples(overloadExamples(overloads))
+}
+
+// overloadExamples collects the examples declared across the given overloads,
+// deduplicated and preserving order.
+func overloadExamples(overloads []celtindex.Overload) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, o := range overloads {
+		for _, ex := range o.Examples {
+			if !seen[ex] {
+				seen[ex] = true
+				out = append(out, ex)
+			}
+		}
+	}
+	return out
 }
 
 func overloadSignature(o *celtindex.Overload, name string) string {
@@ -102,11 +118,50 @@ func RenderField(f *celtindex.Field) string {
 	return codeBlock(sig, f.Desc)
 }
 
-func renderMacro(m celtindex.Macro) string {
-	if m.Desc == "" {
-		return fmt.Sprintf("macro %#q", m.Name)
+func renderMacro(m *celtindex.Macro) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "macro %#q", m.Name)
+	if sig := macroSignature(m); sig != "" {
+		fmt.Fprintf(&b, "\n\n%s", sig)
 	}
-	return fmt.Sprintf("macro %#q\n\n%s", m.Name, m.Desc)
+	if m.Desc != "" {
+		fmt.Fprintf(&b, "\n\n%s", m.Desc)
+	}
+	b.WriteString(renderExamples(m.Examples))
+	return b.String()
+}
+
+// macroSignature renders a macro's call form from its receiver style, arity
+// and var-arg flag. CEL macros carry no typed receiver/argument/result types,
+// so the form is generic: each argument position is "aN" and a var-arg macro
+// ends in "...". This is a display concern, so it lives here rather than in the
+// data-only index.
+func macroSignature(m *celtindex.Macro) string {
+	var parts []string
+	for i := range m.ArgCount {
+		parts = append(parts, fmt.Sprintf("a%d", i+1))
+	}
+	if m.VarArg {
+		parts = append(parts, "...")
+	}
+	sig := m.Name + "(" + strings.Join(parts, ", ") + ")"
+	if m.ReceiverStyle {
+		sig = "recv." + sig
+	}
+	return sig
+}
+
+// renderExamples renders a set of examples as a single ```cel block under a
+// bold "Examples:" label, or "" when there are no examples.
+func renderExamples(examples []string) string {
+	if len(examples) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n**Examples:**\n```cel\n")
+	b.WriteString(strings.Join(examples, "\n"))
+	b.WriteString("\n```")
+	return b.String()
 }
 
 // RenderMacroCall renders a macro invocation: its name, result type, the

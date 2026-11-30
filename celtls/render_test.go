@@ -20,16 +20,17 @@ import (
 // Test string constants reused across table rows so golangci goconst stays
 // quiet about repeated literals.
 const (
-	hvFooBar    = "foo.bar"
-	hvFooCall   = "foo(bar)"
-	hvAlphaBeta = "alpha\nbeta"
-	hvFoo       = "foo"
-	hvBar       = "bar"
-	hvInt       = "int"
-	hvMemberFn  = "hvMember"
-	hvMacroFn   = "hv_macro"
-	hvMacroName = "hv_m"
-	hvVarName   = "hvName"
+	hvFooBar     = "foo.bar"
+	hvFooCall    = "foo(bar)"
+	hvAlphaBeta  = "alpha\nbeta"
+	hvFoo        = "foo"
+	hvBar        = "bar"
+	hvInt        = "int"
+	hvMemberFn   = "hvMember"
+	hvMacroFn    = "hv_macro"
+	hvMacroName  = "hv_m"
+	hvVarName    = "hvName"
+	hvDoesThings = "does things"
 )
 
 // hvNoopMacro expands a hv_macro call to an unchanged hv_macro call so the
@@ -155,7 +156,7 @@ func TestLookupDoc(t *testing.T) {
 		{
 			name: "macro without doc",
 			key:  hvMacroFn,
-			want: "macro `hv_macro`",
+			want: "macro `hv_macro`\n\nhv_macro(...)",
 		},
 		{
 			name: "enum value",
@@ -194,11 +195,25 @@ func TestLookupDoc(t *testing.T) {
 
 // TestRenderMacro covers the macro render branch with and without a description.
 func TestRenderMacro(t *testing.T) {
-	if got := renderMacro(celtindex.Macro{Name: "hv_doc", Desc: "expands to something"}); got != "macro `hv_doc`\n\nexpands to something" {
+	if got := renderMacro(&celtindex.Macro{Name: "hv_doc", Desc: "expands to something"}); got != "macro `hv_doc`\n\nhv_doc()\n\nexpands to something" {
 		t.Errorf("renderMacro with desc = %q", got)
 	}
-	if got := renderMacro(celtindex.Macro{Name: "hv_no_doc"}); got != "macro `hv_no_doc`" {
+	if got := renderMacro(&celtindex.Macro{Name: "hv_no_doc"}); got != "macro `hv_no_doc`\n\nhv_no_doc()" {
 		t.Errorf("renderMacro without desc = %q", got)
+	}
+}
+
+// TestMacroSignature verifies the synthesized generic call form for receiver,
+// global and var-arg macros.
+func TestMacroSignature(t *testing.T) {
+	if got := macroSignature(&celtindex.Macro{Name: "all", ReceiverStyle: true, ArgCount: 2}); got != "recv.all(a1, a2)" {
+		t.Errorf("macroSignature(receiver) = %q", got)
+	}
+	if got := macroSignature(&celtindex.Macro{Name: "has", ArgCount: 1}); got != "has(a1)" {
+		t.Errorf("macroSignature(global) = %q", got)
+	}
+	if got := macroSignature(&celtindex.Macro{Name: "map", ReceiverStyle: true, VarArg: true}); got != "recv.map(...)" {
+		t.Errorf("macroSignature(vararg) = %q", got)
 	}
 }
 
@@ -262,5 +277,36 @@ func TestRenderMacroCallFormatsExpansion(t *testing.T) {
 	inline := RenderMacroCall(hvMacroName, "", FormatMacroExpansion("cond ? yes : no", nil), "")
 	if !strings.Contains(inline, "cond ? yes : no") {
 		t.Errorf("default hover = %q, want the inline expansion", inline)
+	}
+}
+
+// TestRenderMacroExamples verifies a macro's examples render as a single cel
+// block under a bold label, and are omitted when absent.
+func TestRenderMacroExamples(t *testing.T) {
+	got := renderMacro(&celtindex.Macro{Name: hvMacroName, Desc: hvDoesThings, Examples: []string{"[1].hv_m()", "[2].hv_m()"}})
+	want := "macro `hv_m`\n\nhv_m()\n\ndoes things\n\n**Examples:**\n```cel\n[1].hv_m()\n[2].hv_m()\n```"
+	if got != want {
+		t.Errorf("renderMacro with examples =\n%q\nwant\n%q", got, want)
+	}
+	if got := renderMacro(&celtindex.Macro{Name: hvMacroName, Desc: hvDoesThings}); got != "macro `hv_m`\n\nhv_m()\n\ndoes things" {
+		t.Errorf("renderMacro without examples = %q", got)
+	}
+}
+
+// TestRenderFunctionExamples verifies a function's overload examples render
+// after the description, deduplicated across the shown overloads.
+func TestRenderFunctionExamples(t *testing.T) {
+	f := celtindex.Function{
+		Name: "hvF",
+		Overloads: []celtindex.Overload{
+			{ArgTypes: []string{"int"}, ResultType: "int", Examples: []string{"hvF(1)", "hvF(2)"}},
+			{ArgTypes: []string{"string"}, ResultType: "bool", Examples: []string{"hvF(1)"}},
+		},
+		Desc: hvDoesThings,
+	}
+	got := renderFunction(f, "")
+	want := "```go\nfunc hvF(int) int\nfunc hvF(string) bool\n```\n\ndoes things\n\n**Examples:**\n```cel\nhvF(1)\nhvF(2)\n```"
+	if got != want {
+		t.Errorf("renderFunction examples =\n%q\nwant\n%q", got, want)
 	}
 }

@@ -168,11 +168,14 @@ func (ix *Index) indexEnv(env *cel.Env) {
 	ix.namespaces["cel"] = true
 	for _, m := range env.Macros() {
 		if name := m.Function(); IsUserIdent(name) {
+			desc, examples := macroDoc(m)
 			ix.macros[name] = append(ix.macros[name], &Macro{
 				Name:          name,
-				Desc:          macroDescription(m),
+				Desc:          desc,
 				ReceiverStyle: m.IsReceiverStyle(),
 				ArgCount:      m.ArgCount(),
+				VarArg:        strings.Contains(m.MacroKey(), ":*:"),
+				Examples:      examples,
 			})
 			ix.add(name, KindMacro)
 		}
@@ -322,12 +325,14 @@ func docForFunction(name string, fd *decls.FunctionDecl) Function {
 				ReceiverKey:  receiverKeyOf(args[0]),
 				ArgTypes:     joinTypeNames(args[1:]),
 				ResultType:   TypeName(o.ResultType()),
+				Examples:     o.Examples(),
 			})
 			continue
 		}
 		f.Overloads = append(f.Overloads, Overload{
 			ArgTypes:   joinTypeNames(args),
 			ResultType: TypeName(o.ResultType()),
+			Examples:   o.Examples(),
 		})
 	}
 	return f
@@ -367,15 +372,23 @@ func joinTypeNames(ts []*celtypes.Type) []string {
 	return parts
 }
 
-func macroDescription(m parser.Macro) string {
+// macroDoc extracts a macro's description and usage examples from its
+// cel-go documentation (declared via parser.MacroDocs / parser.MacroExamples).
+func macroDoc(m parser.Macro) (desc string, examples []string) {
 	d, ok := m.(interface{ Documentation() *common.Doc })
 	if !ok {
-		return ""
+		return "", nil
 	}
-	if doc := d.Documentation(); doc != nil {
-		return doc.Description
+	doc := d.Documentation()
+	if doc == nil {
+		return "", nil
 	}
-	return ""
+	for _, c := range doc.Children {
+		if c.Kind == common.DocExample {
+			examples = append(examples, c.Description)
+		}
+	}
+	return doc.Description, examples
 }
 
 // --- member / type resolution -------------------------------------------------
@@ -1146,6 +1159,8 @@ type Overload struct {
 	ReceiverKey  string
 	ArgTypes     []string
 	ResultType   string
+	// Examples holds usage examples declared for this overload, if any.
+	Examples []string
 }
 
 // Function documents a top-level or member function.
@@ -1158,13 +1173,18 @@ type Function struct {
 // Macro documents a macro (a name that expands to another expression).
 // ReceiverStyle reports whether the macro is used as a method (receiver) call.
 // ArgCount is the number of arguments the macro expects; a var-arg macro
-// reports 0. A single name may be declared with several arities, each indexed
-// as its own Macro.
+// reports 0 (see VarArg). A single name may be declared with several arities,
+// each indexed as its own Macro.
 type Macro struct {
 	Name          string
 	Desc          string
 	ReceiverStyle bool
 	ArgCount      int
+	// VarArg reports whether the macro accepts a variable number of arguments
+	// (cel reports ArgCount 0 for a var-arg macro, so this disambiguates it).
+	VarArg bool
+	// Examples holds usage examples declared for this macro, if any.
+	Examples []string
 }
 
 // EnumValue documents one value of an enum. EnumShort is the enum's unqualified

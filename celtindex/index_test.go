@@ -604,6 +604,46 @@ func receiverMacroNoop(eh parser.ExprHelper, target celast.Expr, _ []celast.Expr
 	return eh.NewCall("each_is", target), nil
 }
 
+// TestIndexDocExamples verifies usage examples are surfaced in the index for
+// both macros (from cel-go macro docs) and function overloads (from overload
+// examples), so downstream doc generators can render reference-style Examples.
+func TestIndexDocExamples(t *testing.T) {
+	env, err := cel.NewEnv(
+		cel.Macros(cel.ReceiverMacro("each_is", 1, receiverMacroNoop,
+			cel.MacroDocs("checks each element"),
+			cel.MacroExamples(`[1,2].each_is(2)`))),
+		cel.Function("sample",
+			cel.MemberOverload("sample_str", []*cel.Type{cel.StringType}, cel.BoolType,
+				cel.OverloadExamples(`"abc".sample()`)),
+			cel.FunctionDocs("a sample member function")),
+	)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+	ix := celtindex.Build(env, nil)
+
+	m, ok := ix.Macro("each_is")
+	if !ok {
+		t.Fatal("missing each_is macro")
+	}
+	if len(m.Examples) != 1 || m.Examples[0] != `[1,2].each_is(2)` {
+		t.Errorf("each_is examples = %v, want the declared example", m.Examples)
+	}
+
+	f, ok := ix.Function("sample")
+	if !ok || len(f.Overloads) != 1 {
+		t.Fatalf("Function(sample) = %+v, want one overload", f)
+	}
+	if len(f.Overloads[0].Examples) != 1 || f.Overloads[0].Examples[0] != `"abc".sample()` {
+		t.Errorf("sample overload examples = %v, want the declared example", f.Overloads[0].Examples)
+	}
+
+	// The built-in comprehension macros ship examples from cel-go.
+	if m, ok := ix.Macro("all"); !ok || len(m.Examples) == 0 {
+		t.Error("built-in all macro should carry examples from cel-go")
+	}
+}
+
 func slicesContainsName(cands []celtindex.Candidate, name string) bool {
 	for _, c := range cands {
 		if c.Name == name {
