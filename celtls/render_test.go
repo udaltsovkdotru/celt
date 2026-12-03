@@ -166,7 +166,7 @@ func TestLookupDoc(t *testing.T) {
 		{
 			name: "enum",
 			key:  "Color",
-			want: "```go\ntype Color int\n\nconst (\n    RED  Color = 0\n    BLUE Color = 1\n)\n```\n\nthe color enum",
+			want: "```go\ntype Color int\n\nconst (\n    RED  Color = 0\n    BLUE Color = 1\n)\n```\n\nthe color enum\nsecond line",
 		},
 		{
 			name: "scalar field with doc",

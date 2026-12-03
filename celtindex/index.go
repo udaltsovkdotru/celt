@@ -1123,14 +1123,9 @@ func matchLocation(locations []*descriptorpb.SourceCodeInfo_Location, path []int
 
 func fieldComment(loc *descriptorpb.SourceCodeInfo_Location) string {
 	if c := strings.TrimSpace(loc.GetLeadingComments()); c != "" {
-		return firstLine(c)
+		return c
 	}
-	return firstLine(strings.TrimSpace(loc.GetTrailingComments()))
-}
-
-func firstLine(s string) string {
-	before, _, _ := strings.Cut(s, "\n")
-	return before
+	return strings.TrimSpace(loc.GetTrailingComments())
 }
 
 // --- per-kind structs and read-only getters -----------------------------------
