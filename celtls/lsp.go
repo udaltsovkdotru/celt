@@ -184,16 +184,18 @@ func (s *Server) handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 
 func (s *Server) handlers() map[string]handler {
 	h := map[string]handler{
-		"textDocument/didOpen":     s.didOpen,
-		"textDocument/didChange":   s.didChange,
-		"textDocument/didClose":    s.didClose,
-		"textDocument/codeAction":  s.codeAction,
-		"textDocument/formatting":  s.formatting,
-		"textDocument/hover":       s.hover,
-		"textDocument/completion":  s.completion,
-		"workspace/executeCommand": s.executeCommand,
-		"initialize":               s.initialize,
-		"shutdown":                 s.doShutdown,
+		"textDocument/didOpen":              s.didOpen,
+		"textDocument/didChange":            s.didChange,
+		"textDocument/didClose":             s.didClose,
+		"textDocument/codeAction":           s.codeAction,
+		"textDocument/formatting":           s.formatting,
+		"textDocument/hover":                s.hover,
+		"textDocument/completion":           s.completion,
+		"textDocument/semanticTokens/full":  s.semanticTokensFull,
+		"textDocument/semanticTokens/range": s.semanticTokensRange,
+		"workspace/executeCommand":          s.executeCommand,
+		"initialize":                        s.initialize,
+		"shutdown":                          s.doShutdown,
 	}
 	for m, extra := range s.extra {
 		h[m] = extra
@@ -291,6 +293,11 @@ func (s *Server) initialize(ctx context.Context, reply jsonrpc2.Replier, params 
 			HoverProvider:              true,
 			CompletionProvider:         &protocol.CompletionOptions{},
 			ExecuteCommandProvider:     &protocol.ExecuteCommandOptions{Commands: s.advertisedCommands()},
+			SemanticTokensProvider: semanticTokensProviderOptions{
+				Legend: semanticTokenLegend(),
+				Full:   true,
+				Range:  true,
+			},
 		},
 		ServerInfo: &protocol.ServerInfo{Name: s.name, Version: "0.1.0"},
 	}, nil)
@@ -769,6 +776,53 @@ func (s *Server) completion(ctx context.Context, reply jsonrpc2.Replier, params 
 		out = append(out, ci)
 	}
 	return reply(ctx, out, nil)
+}
+
+func (s *Server) semanticTokensFull(ctx context.Context, reply jsonrpc2.Replier, params json.RawMessage) error {
+	var p protocol.SemanticTokensParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return reply(ctx, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, err.Error()))
+	}
+	content, ok := s.docs[p.TextDocument.URI.String()]
+	if !ok {
+		return reply(ctx, &protocol.SemanticTokens{}, nil)
+	}
+	data := semanticTokens(s.analyzer, content)
+	if data == nil {
+		return reply(ctx, &protocol.SemanticTokens{}, nil)
+	}
+	return reply(ctx, &protocol.SemanticTokens{Data: data}, nil)
+}
+
+func (s *Server) semanticTokensRange(ctx context.Context, reply jsonrpc2.Replier, params json.RawMessage) error {
+	var p protocol.SemanticTokensRangeParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return reply(ctx, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, err.Error()))
+	}
+	content, ok := s.docs[p.TextDocument.URI.String()]
+	if !ok {
+		return reply(ctx, &protocol.SemanticTokens{}, nil)
+	}
+	startOff, _, _, okStart := celtsource.LineByteColOffset(content, int(p.Range.Start.Line), int(p.Range.Start.Character))
+	if !okStart {
+		return reply(ctx, &protocol.SemanticTokens{}, nil)
+	}
+	endOff, _, _, okEnd := celtsource.LineByteColOffset(content, int(p.Range.End.Line), int(p.Range.End.Character))
+	if !okEnd {
+		endOff = len(content)
+	}
+	toks := computeTokens(s.analyzer, content)
+	keep := make([]semToken, 0, len(toks))
+	for i := range toks {
+		if t := toks[i]; t.start >= startOff && t.start < endOff {
+			keep = append(keep, t)
+		}
+	}
+	data := encodeSemanticTokens(content, keep)
+	if data == nil {
+		return reply(ctx, &protocol.SemanticTokens{}, nil)
+	}
+	return reply(ctx, &protocol.SemanticTokens{Data: data}, nil)
 }
 
 // snippetPlaceholderRx matches LSP snippet tab-stop and placeholder syntax

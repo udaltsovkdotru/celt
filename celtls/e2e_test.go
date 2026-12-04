@@ -35,6 +35,8 @@ const (
 	e2eMethodCodeAction = "textDocument/codeAction"
 	e2eMethodPublish    = "textDocument/publishDiagnostics"
 
+	e2eMethodSemanticTokensFull = "textDocument/semanticTokens/full"
+
 	e2eSourceFormatKind = "source.format"
 )
 
@@ -365,6 +367,15 @@ func TestE2EInitialize(t *testing.T) {
 	if init.Capabilities.CompletionProvider == nil {
 		t.Error("e2e: CompletionProvider not advertised")
 	}
+	if init.Capabilities.SemanticTokensProvider == nil {
+		t.Error("e2e: SemanticTokensProvider not advertised")
+	} else if legend, ok := init.Capabilities.SemanticTokensProvider.(semanticTokensProviderOptions); ok {
+		if len(legend.Legend.TokenTypes) == 0 {
+			t.Error("e2e: semantic tokens legend is empty")
+		}
+	} else {
+		t.Errorf("e2e: SemanticTokensProvider = %#v, want semanticTokensProviderOptions", init.Capabilities.SemanticTokensProvider)
+	}
 	if ts, _ := init.Capabilities.TextDocumentSync.(protocol.TextDocumentSyncKind); ts != protocol.TextDocumentSyncKindFull {
 		t.Errorf("e2e: TextDocumentSync = %v, want %v", ts, protocol.TextDocumentSyncKindFull)
 	}
@@ -535,6 +546,47 @@ func TestE2ECodeActions(t *testing.T) {
 	}
 	if !formatAction {
 		t.Errorf("e2e: expected a source.format action, got %+v", acts)
+	}
+}
+
+// TestE2ESemanticTokens drives open -> semanticTokens/full and asserts the
+// returned data classifies identifiers, functions, macros and literals.
+func TestE2ESemanticTokens(t *testing.T) {
+	s, _ := e2eNewServer(t)
+	const doc = `service.size() > 0 && processData("x") && matches_any("a")`
+	e2eOpen(t, s, e2eLifecycleURI, doc)
+	st := e2eDispatch(t, s, e2eMethodSemanticTokensFull, protocol.SemanticTokensParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: e2eLifecycleURI},
+	})
+	tokens, ok := st.result.(*protocol.SemanticTokens)
+	if !ok || tokens == nil {
+		t.Fatalf("e2e: semanticTokens result = %#v, want *protocol.SemanticTokens", st.result)
+	}
+	if len(tokens.Data) == 0 {
+		t.Fatal("e2e: no semantic tokens returned")
+	}
+	assertHasTokens(t, tokens.Data,
+		wantTok(0, 0, 7, stVariable),   // service
+		wantTok(0, 8, 4, stMethod),     // size (member call)
+		wantTok(0, 15, 1, stOperator),  // >
+		wantTok(0, 17, 1, stNumber),    // 0
+		wantTok(0, 22, 11, stFunction), // processData
+		wantTok(0, 34, 3, stString),    // "x"
+		wantTok(0, 42, 11, stMacro),    // matches_any
+		wantTok(0, 54, 3, stString),    // "a"
+	)
+}
+
+// TestE2ESemanticTokensUnknownDocument asserts semanticTokens/full degrades to
+// an empty result for an unregistered document.
+func TestE2ESemanticTokensUnknownDocument(t *testing.T) {
+	s, _ := e2eNewServer(t)
+	st := e2eDispatch(t, s, e2eMethodSemanticTokensFull, protocol.SemanticTokensParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: e2eUnknownURI},
+	})
+	tokens, ok := st.result.(*protocol.SemanticTokens)
+	if !ok || tokens == nil || len(tokens.Data) != 0 {
+		t.Errorf("e2e: semanticTokens for unknown doc = %#v, want empty", st.result)
 	}
 }
 
