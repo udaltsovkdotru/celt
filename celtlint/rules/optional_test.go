@@ -18,6 +18,8 @@ const (
 	opPath        = "test.cel"
 	opCmpNickname = `p.nickname == "bob"`
 	opCmpAge      = `p.age == 1`
+	opFixNickname = `has(p.nickname) && p.nickname == "bob"`
+	opFixCity     = `has(p.address.city) && p.address.city == "nyc"`
 )
 
 // opDescriptorSet builds a descriptor set with a proto3 test.Person (a proto3
@@ -42,6 +44,13 @@ func opDescriptorSet() *descriptorpb.FileDescriptorSet {
 								Number:         proto.Int32(1),
 								Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
 								Type:           descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+								Proto3Optional: proto.Bool(true),
+							},
+							{
+								Name:           proto.String("active"),
+								Number:         proto.Int32(4),
+								Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:           descriptorpb.FieldDescriptorProto_TYPE_BOOL.Enum(),
 								Proto3Optional: proto.Bool(true),
 							},
 							{
@@ -242,43 +251,43 @@ func TestOptionalMissingHasCheckFix(t *testing.T) {
 			name:    "proto3 optional",
 			cfg:     OptionalConfig{Proto3Optional: true},
 			content: opCmpNickname,
-			fix:     `has(p.nickname)`,
-			want:    `has(p.nickname) == "bob"`,
+			fix:     opFixNickname,
+			want:    opFixNickname,
 		},
 		{
 			name:    "proto3 value singular",
 			cfg:     OptionalConfig{Proto3Value: true},
 			content: opCmpAge,
-			fix:     `has(p.age)`,
-			want:    `has(p.age) == 1`,
+			fix:     `has(p.age) && p.age == 1`,
+			want:    `has(p.age) && p.age == 1`,
 		},
 		{
 			name:    "proto2 explicit presence",
 			cfg:     OptionalConfig{Proto2Existence: true},
 			content: `l.note == "x"`,
-			fix:     `has(l.note)`,
-			want:    `has(l.note) == "x"`,
+			fix:     `has(l.note) && l.note == "x"`,
+			want:    `has(l.note) && l.note == "x"`,
 		},
 		{
 			name:    "chained optional receiver",
 			cfg:     OptionalConfig{Proto3Optional: true},
 			content: `p.address.city == "nyc"`,
-			fix:     `has(p.address.city)`,
-			want:    `has(p.address.city) == "nyc"`,
+			fix:     opFixCity,
+			want:    opFixCity,
 		},
 		{
 			name:    "whitespace around dot",
 			cfg:     OptionalConfig{Proto3Optional: true},
 			content: `p.  nickname == "bob"`,
-			fix:     `has(p.  nickname)`,
-			want:    `has(p.  nickname) == "bob"`,
+			fix:     `has(p.  nickname) && p.  nickname == "bob"`,
+			want:    `has(p.  nickname) && p.  nickname == "bob"`,
 		},
 		{
 			name:    "single finding among many accesses",
 			cfg:     OptionalConfig{Proto3Optional: true},
 			content: `p.nickname == "bob" && p.age == 1`,
-			fix:     `has(p.nickname)`,
-			want:    `has(p.nickname) == "bob" && p.age == 1`,
+			fix:     opFixNickname,
+			want:    `has(p.nickname) && p.nickname == "bob" && p.age == 1`,
 		},
 	}
 	for _, tc := range cases {
@@ -306,6 +315,11 @@ func TestOptionalMissingHasCheckFix(t *testing.T) {
 					t.Errorf("kept findings still contain fixable finding %+v", kept[i])
 				}
 			}
+			// The fix must not break the code: the guarded source must still
+			// type-check.
+			if _, issues := opEnv(t).Compile(fixed); issues.Err() != nil {
+				t.Errorf("fixed source %q does not compile: %v", fixed, issues.Err())
+			}
 			if after := opAnalyze(t, tc.cfg, fixed); opCountByCode(after) != 0 {
 				t.Errorf("re-Analyze(fixed) still reports missing-has-check: %+v", after)
 			}
@@ -314,8 +328,9 @@ func TestOptionalMissingHasCheckFix(t *testing.T) {
 }
 
 // TestOptionalEscapedFieldFixWrapsWholeSelect asserts the fix for an escaped
-// field name (e.g. `nick-name`) wraps the full `receiver.field` select, not
-// just the field token, so the replacement stays valid CEL.
+// field name (e.g. `nick-name`) guards the whole enclosing boolean expression,
+// wrapping the full `receiver.field` select with has() and prepending the
+// comparison, so the replacement stays valid CEL.
 func TestOptionalEscapedFieldFixWrapsWholeSelect(t *testing.T) {
 	const name = "native.Person"
 	typ, err := celtypes.NewNativeType(reflect.TypeFor[struct {
@@ -344,18 +359,66 @@ func TestOptionalEscapedFieldFixWrapsWholeSelect(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected an optional field finding: %+v", fs)
 	}
-	const want = "has(a.`nick-name`) == 'x'"
-	const fix = "has(a.`nick-name`)"
+	const want = "has(a.`nick-name`) && a.`nick-name` == 'x'"
+	const fix = "has(a.`nick-name`) && a.`nick-name` == 'x'"
 	if f.Fix != fix {
 		t.Errorf("Fix = %q, want %q", f.Fix, fix)
 	}
-	// The fix range must cover the whole select (receiver through field token),
-	// even though the diagnostic range only highlights the field name.
+	// The fix range must cover the whole enclosing boolean expression, even
+	// though the diagnostic range only highlights the field name.
 	if f.FixStart.Line != 0 || f.FixStart.Char != 0 {
-		t.Errorf("FixStart = %+v, want the start of the receiver", f.FixStart)
+		t.Errorf("FixStart = %+v, want the start of the boolean expression", f.FixStart)
 	}
 	if fixed, _, changed := celtlint.ApplyFixes(src, fs); !changed || fixed != want {
 		t.Errorf("fixed source = %q (changed=%v), want %q", fixed, changed, want)
+	}
+	if _, issues := env.Compile(want); issues.Err() != nil {
+		t.Errorf("fixed source %q does not compile: %v", want, issues.Err())
+	}
+}
+
+// TestOptionalOnlyFlagsBooleanContexts asserts the rule only fires when the
+// optional access sits inside a boolean-returning expression (so the has()
+// guard fix keeps the result boolean), and that the fix for a boolean field
+// guards just the access while a non-boolean field is ignored when used as a
+// value.
+func TestOptionalOnlyFlagsBooleanContexts(t *testing.T) {
+	cfg := OptionalConfig{Proto3Optional: true}
+	emits := []struct{ content, want string }{
+		// A bool optional field used directly as a boolean is guarded in place.
+		{content: `p.active`, want: `has(p.active) && p.active`},
+		{content: `p.active == true`, want: `has(p.active) && p.active == true`},
+		{content: `p.active && p.age == 1`, want: `has(p.active) && p.active && p.age == 1`},
+		// A non-bool field is guarded by prepending its enclosing comparison.
+		{content: `p.nickname == "bob"`, want: opFixNickname},
+		{content: `p.nickname.size() > 0`, want: `has(p.nickname) && p.nickname.size() > 0`},
+	}
+	for _, tc := range emits {
+		fs := opAnalyze(t, cfg, tc.content)
+		if _, ok := opFindByCode(fs); !ok {
+			t.Errorf("%q: no missing-has-check finding in %+v", tc.content, fs)
+			continue
+		}
+		if fixed, _, changed := celtlint.ApplyFixes(tc.content, fs); !changed || fixed != tc.want {
+			t.Errorf("%q: fixed = %q (changed=%v), want %q", tc.content, fixed, changed, tc.want)
+		}
+		if _, issues := opEnv(t).Compile(tc.want); issues.Err() != nil {
+			t.Errorf("%q: fixed source %q does not compile: %v", tc.content, tc.want, issues.Err())
+		}
+	}
+	// Accessing an optional field purely as a value (no boolean expression)
+	// has no valid has() guard, so the rule must not report it.
+	ignored := []string{
+		`p.nickname`,        // string used as a value
+		`p.address`,         // message used as a value
+		`[p.nickname]`,      // string as a list element
+		`p.nickname.size()`, // string as a method receiver (int result)
+		`p.address.city`,    // string used as a value
+	}
+	for _, content := range ignored {
+		if fs := opAnalyze(t, cfg, content); opCountByCode(fs) != 0 {
+			t.Errorf("%q: expected no missing-has-check findings, got %+v", content, fs)
+		}
 	}
 }
 
@@ -370,7 +433,7 @@ func TestOptionalNoFalsePositive(t *testing.T) {
 		{
 			name:    "has guard on same field",
 			cfg:     OptionalConfig{Proto3Optional: true},
-			content: `has(p.nickname) && p.nickname == "bob"`,
+			content: opFixNickname,
 		},
 		{
 			name:    "non optional field under proto3-optional config",
@@ -380,7 +443,7 @@ func TestOptionalNoFalsePositive(t *testing.T) {
 		{
 			name:    "has guard on chained optional field",
 			cfg:     OptionalConfig{Proto3Optional: true},
-			content: `has(p.address.city) && p.address.city == "nyc"`,
+			content: opFixCity,
 		},
 		{
 			name:    "empty config disables rule",
@@ -406,7 +469,7 @@ func TestOptionalBranchSensitive(t *testing.T) {
 		content string
 		want    int
 	}{
-		{name: "guarded and", content: `has(p.nickname) && p.nickname == "bob"`, want: 0},
+		{name: "guarded and", content: opFixNickname, want: 0},
 		{name: "explicit true guard", content: `(has(p.nickname) == true) && p.nickname == "bob"`, want: 0},
 		{name: "explicit false does not guard", content: `(has(p.nickname) == false) && p.nickname == "bob"`, want: 1},
 		{name: "guarded ternary true", content: `has(p.nickname) ? p.nickname == "bob" : true`, want: 0},

@@ -275,6 +275,11 @@ func (o *optionalFacts) walk(e celast.NavigableExpr, present map[string]bool, sc
 }
 
 // reportSelect reports an unguarded optional-field access on a select.
+//
+// The rule only fires when the access sits inside a boolean-returning
+// expression, because the auto-fix guards that expression: it prepends the
+// minimal enclosing boolean expression with `has(receiver.field) && `, which
+// keeps the result boolean and so never changes the expression's type.
 func (o *optionalFacts) reportSelect(e celast.NavigableExpr, present map[string]bool, scopes []presenceScope) {
 	sel := e.AsSelect()
 	if sel.IsTestOnly() {
@@ -294,7 +299,7 @@ func (o *optionalFacts) reportSelect(e celast.NavigableExpr, present map[string]
 	// CEL, so its range starts at the field token instead of the
 	// receiver. A select's own offset range starts at the dot,
 	// so derive the receiver's leftmost offset by walking the
-	// whole select expression; the fix wraps the entire select.
+	// whole select expression.
 	fixStart, _ := celtlint.ExprByteSpan(o.sInfo, o.ro, e)
 	tok := endOff
 	for tok < len(o.content) && celtsource.IsSpace(o.content[tok]) {
@@ -307,6 +312,23 @@ func (o *optionalFacts) reportSelect(e celast.NavigableExpr, present map[string]
 	} else {
 		endOff = tok + len(field)
 	}
+	// Only report accesses used in a boolean expression: prepending that
+	// expression with `has(...) && ` must keep it boolean, otherwise the fix
+	// would change the access's value type and break the code.
+	target, ok := boolGuardTarget(e)
+	if !ok {
+		return
+	}
+	fieldSrc := o.content[fixStart:endOff]
+	// The guarded range is the whole boolean expression, unless the field
+	// access itself is already boolean (then only the access is guarded).
+	tStart, tEnd := fixStart, endOff
+	if target.ID() != e.ID() {
+		tStart, tEnd = celtlint.ExprByteSpan(o.sInfo, o.ro, target)
+		if tEnd <= tStart {
+			return
+		}
+	}
 	hint := "guard this optional field access with a has() check"
 	if display != "" {
 		hint = fmt.Sprintf("guard access with has(%s.%s)", display, ft)
@@ -318,10 +340,26 @@ func (o *optionalFacts) reportSelect(e celast.NavigableExpr, present map[string]
 		Start:    celtsource.OffsetToPos(o.content, startOff),
 		End:      celtsource.OffsetToPos(o.content, endOff),
 		Hint:     hint,
-		Fix:      "has(" + o.content[fixStart:endOff] + ")",
-		FixStart: celtsource.OffsetToPos(o.content, fixStart),
-		FixEnd:   celtsource.OffsetToPos(o.content, endOff),
+		Fix:      "has(" + fieldSrc + ") && " + o.content[tStart:tEnd],
+		FixStart: celtsource.OffsetToPos(o.content, tStart),
+		FixEnd:   celtsource.OffsetToPos(o.content, tEnd),
 	})
+}
+
+// boolGuardTarget returns the minimal expression node containing the field
+// access e that is boolean-typed (e itself when it is already a boolean), or
+// false when the access is not used in a boolean expression at all.
+func boolGuardTarget(e celast.NavigableExpr) (celast.NavigableExpr, bool) {
+	for {
+		if t := e.Type(); t != nil && t.Kind() == celtypes.BoolKind {
+			return e, true
+		}
+		p, ok := e.Parent()
+		if !ok {
+			return nil, false
+		}
+		e = p
+	}
 }
 
 // isBoolLit reports whether e is a boolean literal with value val.
