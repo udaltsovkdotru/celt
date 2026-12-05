@@ -1,0 +1,25 @@
+id = "celt"
+name = "CEL"
+version = "0.1.0"
+schema_version = 1
+authors = ["celt contributors"]
+description = "CEL language support: syntax highlighting (tree-sitter-cel) and the celt language server"
+repository = "https://github.com/udaltsovkdotru/celt"
+languages = ["languages/cel"]
+capabilities = []
+
+# Rust WASM extension host; src/lib.rs launches the celt language server
+# (compiled to extension.wasm by scripts/build-extension.sh).
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
+# Grammar: compiled to WASM at grammars/cel.wasm by scripts/build-grammar.sh.
+# The rev is pinned in ../shared/tree-sitter-cel-version.
+[grammars.cel]
+repository = "https://github.com/bufbuild/tree-sitter-cel"
+rev = "fd2e8efaa07e71e46dcc1d5c4c85556a742d8c36"
+
+[language_servers.celt]
+language = "CEL"
+languages = []

@@ -1,0 +1,4 @@
+.direnv
+
+# Build artifacts (e.g. `just build` -> target/celt)
+/target/

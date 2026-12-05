@@ -1,0 +1,80 @@
+{
+  "name": "celt",
+  "displayName": "CEL (celt)",
+  "description": "CEL syntax highlighting and celt language server (lint/format) for .cel files",
+  "version": "0.1.0",
+  "publisher": "udaltsovk",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:cel"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "cel",
+        "aliases": [
+          "CEL",
+          "cel"
+        ],
+        "extensions": [
+          ".cel"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cel",
+        "scopeName": "source.cel",
+        "path": "./syntaxes/cel.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "celt",
+      "properties": {
+        "celt.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the celt language server."
+        },
+        "celt.serverCommand": {
+          "type": "string",
+          "default": "celt",
+          "description": "Path or name of the celt binary to use as the language server."
+        },
+        "celt.serverArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": ["lsp"],
+          "description": "Extra arguments passed to the celt server, e.g. [\"lsp\", \"--descriptor\", \"/path/to/desc.pb\"]."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run generate-grammar && npm run compile",
+    "generate-grammar": "node scripts/generate-grammar.mjs",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@types/node": "^18.0.0",
+    "typescript": "^5.4.0"
+  }
+}

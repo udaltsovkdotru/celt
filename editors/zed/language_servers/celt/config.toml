@@ -1,0 +1,4 @@
+name = "celt"
+language = "cel"
+command = [{ name = "celt", args = ["lsp"] }]
+config = {}

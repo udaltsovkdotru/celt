@@ -1,0 +1,9 @@
+# Compiled tree-sitter-cel grammar (built by scripts/build-grammar.sh into
+# grammars/cel.wasm). Current Zed loads grammars as WASM; the .wasm is
+# intentionally not committed — rebuild it with: ./scripts/build-grammar.sh
+grammars/
+
+# Rust extension host build output (cargo target dir) and the compiled WASM
+# (built by scripts/build-extension.sh into extension.wasm).
+target/
+extension.wasm

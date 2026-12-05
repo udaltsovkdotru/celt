@@ -1,0 +1,13 @@
+.vscode/**
+.vscode-test/**
+src/**
+scripts/**
+client/**
+**/*.map
+**/*.d.ts
+tsconfig.json
+.gitignore
+**/*.vsix
+node_modules/.cache/**
+# tree-sitter-cel fetch cache used by scripts/generate-grammar.mjs
+.tree-sitter-cel/**
