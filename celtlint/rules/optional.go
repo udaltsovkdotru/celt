@@ -118,12 +118,8 @@ func (*optionalFacts) keyFor(recv, field string) string { return recv + "." + fi
 func (o *optionalFacts) posWhenTrue(e celast.NavigableExpr, scopes []presenceScope) map[string]bool {
 	switch e.Kind() {
 	case celast.SelectKind:
-		if sel := e.AsSelect(); sel.IsTestOnly() {
-			// A guard whose receiver can't be identified (key == "") must
-			// not supply a presence fact.
-			if key, _, field, isOpt := optionalReceiver(o.idx, o.required, o.sInfo, o.ro, o.content, sel, scopes); isOpt && key != "" {
-				return map[string]bool{o.keyFor(key, field): true}
-			}
+		if e.AsSelect().IsTestOnly() {
+			return o.selectChainFacts(e, scopes)
 		}
 	case celast.CallKind:
 		fn := e.AsCall().FunctionName()
@@ -249,6 +245,16 @@ func (o *optionalFacts) walk(e celast.NavigableExpr, present map[string]bool, sc
 		return
 	case celast.SelectKind:
 		o.reportSelect(e, present, scopes)
+		// A non-test-only select's receiver may itself access an optional field
+		// (e.g. `p.notes.zip` reads zip through the optional `p.notes`); walk
+		// the receiver so that intermediate optional access is reported too.
+		// A test-only select (`has(x.f)`) is itself the guard, so its receiver
+		// is already protected and must not be walked.
+		if !e.AsSelect().IsTestOnly() {
+			if op, ok := e.AsSelect().Operand().(celast.NavigableExpr); ok {
+				o.walk(op, present, scopes)
+			}
+		}
 		return
 	case celast.CallKind:
 		fn := e.AsCall().FunctionName()
@@ -393,6 +399,33 @@ func interFacts(a, b map[string]bool) map[string]bool {
 		}
 	}
 	return out
+}
+
+// selectChainFacts returns the presence facts known true when a test-only
+// select e (`has(recv.field)`) evaluates true. Guarding a deep field also
+// protects every intermediate optional field in the receiver chain (e.g.
+// `has(p.notes.zip)` guarantees `p.notes` is present), so each optional field
+// along the chain is recorded; otherwise a later walk of the receiver would
+// report a false positive.
+func (o *optionalFacts) selectChainFacts(e celast.NavigableExpr, scopes []presenceScope) map[string]bool {
+	facts := map[string]bool{}
+	o.collectChainFacts(e, scopes, facts)
+	return facts
+}
+
+// collectChainFacts walks a select's receiver chain, recording a presence fact
+// for every select whose field is optional under the configured mask.
+func (o *optionalFacts) collectChainFacts(e celast.NavigableExpr, scopes []presenceScope, facts map[string]bool) {
+	if e.Kind() != celast.SelectKind {
+		return
+	}
+	sel := e.AsSelect()
+	if key, _, field, isOpt := optionalReceiver(o.idx, o.required, o.sInfo, o.ro, o.content, sel, scopes); isOpt && key != "" {
+		facts[o.keyFor(key, field)] = true
+	}
+	if op, ok := sel.Operand().(celast.NavigableExpr); ok {
+		o.collectChainFacts(op, scopes, facts)
+	}
 }
 
 // optionalReceiver reports whether sel selects a field whose presence kind

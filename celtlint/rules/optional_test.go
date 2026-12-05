@@ -66,6 +66,14 @@ func opDescriptorSet() *descriptorpb.FileDescriptorSet {
 								Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
 								TypeName: proto.String(".test.Address"),
 							},
+							{
+								Name:           proto.String("notes"),
+								Number:         proto.Int32(5),
+								Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:           descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+								TypeName:       proto.String(".test.Address"),
+								Proto3Optional: proto.Bool(true),
+							},
 						},
 					},
 					{
@@ -419,6 +427,48 @@ func TestOptionalOnlyFlagsBooleanContexts(t *testing.T) {
 		if fs := opAnalyze(t, cfg, content); opCountByCode(fs) != 0 {
 			t.Errorf("%q: expected no missing-has-check findings, got %+v", content, fs)
 		}
+	}
+}
+
+// TestOptionalGuardsFieldOfOptionalReceiver asserts that accessing a field
+// that is itself not optional, but is reached through an optional message
+// field, is still reported (guarding the intermediate optional access). The
+// `p.notes.zip` chain reads zip through the proto3 `optional` message field
+// `p.notes`; zip is a plain proto3 value and so is not itself optional.
+func TestOptionalGuardsFieldOfOptionalReceiver(t *testing.T) {
+	cfg := OptionalConfig{Proto3Optional: true}
+	fs := opAnalyze(t, cfg, `p.notes.zip == 1`)
+	f, ok := opFindByCode(fs)
+	if !ok {
+		t.Fatalf("expected a missing-has-check finding for the optional receiver: %+v", fs)
+	}
+	if want := "guard access with has(p.notes)"; f.Hint != want {
+		t.Errorf("Hint = %q, want %q", f.Hint, want)
+	}
+	want := `has(p.notes) && p.notes.zip == 1`
+	if f.Fix != want {
+		t.Errorf("Fix = %q, want %q", f.Fix, want)
+	}
+	if fixed, _, changed := celtlint.ApplyFixes(`p.notes.zip == 1`, fs); !changed || fixed != want {
+		t.Errorf("fixed source = %q (changed=%v), want %q", fixed, changed, want)
+	}
+	if _, issues := opEnv(t).Compile(want); issues.Err() != nil {
+		t.Errorf("fixed source %q does not compile: %v", want, issues.Err())
+	}
+}
+
+// TestOptionalGuardedChainProtectsIntermediateField asserts that guarding a
+// deep field also protects the intermediate optional fields in its receiver
+// chain, so no false positive is reported once the receiver is walked.
+func TestOptionalGuardedChainProtectsIntermediateField(t *testing.T) {
+	// With both proto3-value and proto3-optional enabled, `address` (a singular
+	// message field) and `city` (a proto3 optional) are both optional. Guarding
+	// `has(p.address.city)` protects both, so nothing should be reported.
+	fs := opAnalyze(t,
+		OptionalConfig{Proto3Value: true, Proto3Optional: true},
+		`has(p.address.city) && p.address.city == "nyc"`)
+	if n := opCountByCode(fs); n != 0 {
+		t.Errorf("guarded chain got %d missing-has-check findings, want 0: %+v", n, fs)
 	}
 }
 
