@@ -472,3 +472,120 @@ func TestIndentOverridePreservesRuleConfig(t *testing.T) {
 		t.Errorf("DocFormat with fmt.break-operators: false broke operators; got %+v", edit)
 	}
 }
+
+// TestServerDocument verifies the Document accessor tracks the server's live
+// buffer state: a closed document is not open, an open one returns its content.
+func TestServerDocument(t *testing.T) {
+	s := New(lsNewAnalyzer(t))
+	const uri = "file:///doc.cel"
+	if content, ok := s.Document(uri); ok || content != "" {
+		t.Fatalf("Document(%q) before open = (%q,%v), want (\"\",false)", uri, content, ok)
+	}
+	const want = "service == 1"
+	s.docs[uri] = want
+	content, ok := s.Document(uri)
+	if !ok || content != want {
+		t.Fatalf("Document(%q) after open = (%q,%v), want (%q,true)", uri, content, ok, want)
+	}
+	delete(s.docs, uri)
+	if _, ok := s.Document(uri); ok {
+		t.Fatalf("Document(%q) after close reports open", uri)
+	}
+}
+
+// TestServerRegisterDocument verifies that a text-document handler registered
+// via RegisterDocument receives the resolved live buffer text, so a plugin does
+// not have to look the document up itself.
+func TestServerRegisterDocument(t *testing.T) {
+	s := New(lsNewAnalyzer(t))
+	s.initialized = true
+	const uri = "file:///reg.cel"
+	const content = "service == 1"
+	s.docs[uri] = content
+
+	var got *DocumentContext
+	s.RegisterDocument("textDocument/definition", func(ctx context.Context, reply jsonrpc2.Replier, doc DocumentContext) error {
+		got = &doc
+		return reply(ctx, &protocol.Location{URI: doc.URI}, nil)
+	})
+
+	req, err := jsonrpc2.NewCall(jsonrpc2.NewNumberID(1), "textDocument/definition", protocol.DefinitionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(uri)},
+		Position:     protocol.Position{Line: 0, Character: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handle(context.Background(), func(_ context.Context, _ any, _ error) error { return nil }, req); err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("registered document handler was not invoked")
+	}
+	if got.URI.String() != uri || !got.Open || got.Content != content {
+		t.Errorf("resolved document = %+v, want URI=%q open=true content=%q", got, uri, content)
+	}
+	if len(got.Params) == 0 {
+		t.Error("DocumentContext.Params is empty")
+	}
+}
+
+// TestServerRegisterDocumentUnopened verifies that a document request for a URI
+// the server has not opened is passed to the handler with empty content and
+// Open=false, rather than failing the request.
+func TestServerRegisterDocumentUnopened(t *testing.T) {
+	s := New(lsNewAnalyzer(t))
+	s.initialized = true
+	const uri = "file:///not-open.cel"
+
+	var got *DocumentContext
+	s.RegisterDocument("textDocument/definition", func(ctx context.Context, reply jsonrpc2.Replier, doc DocumentContext) error {
+		got = &doc
+		return reply(ctx, nil, nil)
+	})
+
+	req, err := jsonrpc2.NewCall(jsonrpc2.NewNumberID(1), "textDocument/definition", protocol.DefinitionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(uri)},
+		Position:     protocol.Position{Line: 0, Character: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handle(context.Background(), func(_ context.Context, _ any, _ error) error { return nil }, req); err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("registered document handler was not invoked")
+	}
+	if got.URI.String() != uri || got.Open || got.Content != "" {
+		t.Errorf("resolved document = %+v, want URI=%q open=false content=\"\"", got, uri)
+	}
+}
+
+// TestServerRegisterDocumentMissingURI verifies that a request without a
+// textDocument.uri is rejected with InvalidParams before the handler runs.
+func TestServerRegisterDocumentMissingURI(t *testing.T) {
+	s := New(lsNewAnalyzer(t))
+	s.initialized = true
+
+	called := false
+	s.RegisterDocument("textDocument/definition", func(_ context.Context, _ jsonrpc2.Replier, _ DocumentContext) error {
+		called = true
+		return nil
+	})
+
+	req, err := jsonrpc2.NewCall(jsonrpc2.NewNumberID(1), "textDocument/definition", map[string]any{"position": map[string]int{"line": 0, "character": 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, got := lsCapture()
+	if err := s.handle(context.Background(), reply, req); err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Error("document handler ran for a request without textDocument.uri")
+	}
+	if got.err == nil {
+		t.Fatal("expected an InvalidParams error for a missing textDocument.uri")
+	}
+}

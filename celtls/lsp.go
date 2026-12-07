@@ -142,6 +142,65 @@ func WithName(name string) Option {
 // dispatch table.
 func (s *Server) Register(method string, h handler) { s.extra[method] = h }
 
+// Document returns the current live buffer text for the given document URI and
+// whether the document is currently open. The text is kept in sync by the
+// built-in didOpen/didChange handlers, so this is the reliable source for a
+// request that needs the buffer content — re-reading the file from disk by URI
+// path is not, since a client's URIs may be host-side paths that do not exist
+// when the server runs in a container.
+func (s *Server) Document(docURI string) (string, bool) {
+	content, ok := s.docs[docURI]
+	return content, ok
+}
+
+// DocumentContext is what a text-document plugin handler receives: the target
+// document resolved from the request params together with the original params.
+type DocumentContext struct {
+	// URI is the target document URI taken from the request params.
+	URI uri.URI
+	// Content is the current live buffer text for URI, or "" when the document
+	// is not currently open.
+	Content string
+	// Open reports whether URI is currently open in the server.
+	Open bool
+	// Params is the original JSON-RPC params of the request, so the handler can
+	// read method-specific fields beyond the document identity.
+	Params json.RawMessage
+}
+
+// DocumentHandler handles a JSON-RPC method not covered by the built-in
+// dispatch table. Unlike handler, it receives the request's target document,
+// resolved from the params' textDocument.uri to the live buffer text, so a
+// plugin implementing e.g. textDocument/definition only has to extract the
+// identifier under the cursor from doc.Content.
+type DocumentHandler func(ctx context.Context, reply jsonrpc2.Replier, doc DocumentContext) error
+
+// RegisterDocument registers a text-document handler for a JSON-RPC method not
+// covered by the built-in dispatch table. The target URI is read from the
+// params' textDocument.uri field and its buffer text is looked up via Document,
+// which are handed to the handler so it does not have to resolve them itself.
+// A request whose params carry no textDocument.uri is rejected with
+// InvalidParams before the handler runs.
+func (s *Server) RegisterDocument(method string, h DocumentHandler) {
+	s.extra[method] = func(ctx context.Context, reply jsonrpc2.Replier, params json.RawMessage) error {
+		var target struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		if err := json.Unmarshal(params, &target); err != nil {
+			return reply(ctx, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, err.Error()))
+		}
+		if target.TextDocument.URI == "" {
+			return reply(ctx, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams,
+				"params missing textDocument.uri"))
+		}
+		doc := DocumentContext{URI: uri.URI(target.TextDocument.URI), Params: params}
+		doc.Content, doc.Open = s.Document(target.TextDocument.URI)
+		return h(ctx, reply, doc)
+	}
+}
+
 func (s *Server) Run() error {
 	conn := jsonrpc2.NewConn(jsonrpc2.NewStream(&stdioConn{in: os.Stdin, out: os.Stdout}))
 	s.conn = conn
