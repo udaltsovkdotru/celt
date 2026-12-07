@@ -40,7 +40,7 @@ func Hover(an HoverBackend, content string, line, char int) string {
 		return ""
 	}
 	if isMacro(an, name) {
-		if mc, ok := macroCallAtCursor(an, content, line, char); ok {
+		if mc, ok := MacroCallAtCursor(an, content, line, char); ok {
 			desc, _ := ix.Macro(name)
 			return RenderMacroCall(mc.Name, mc.ResultType, FormatMacroExpansion(mc.Expansion, an.FormatConfig()), desc.Desc)
 		}
@@ -73,17 +73,15 @@ func Hover(an HoverBackend, content string, line, char int) string {
 // IdentifierAt returns the identifier that begins at (or spans) the given line
 // and byte column, and whether one is present.
 func IdentifierAt(content string, line, char int) (string, bool) {
-	off, lineStart, lineEnd, ok := celtsource.LineByteColOffset(content, line, char)
+	off, _, lineEnd, ok := celtsource.LineByteColOffset(content, line, char)
 	if !ok {
 		return "", false
 	}
 	if off >= lineEnd || !celtsource.IsIdentByte(content[off]) {
 		return "", false
 	}
-	start, end := off, off
-	for start > lineStart && celtsource.IsIdentByte(content[start-1]) {
-		start--
-	}
+	start := celtsource.IdentStart(content, off)
+	end := off
 	for end < lineEnd && celtsource.IsIdentByte(content[end]) {
 		end++
 	}
@@ -132,10 +130,10 @@ func isMacro(an HoverBackend, name string) bool {
 	return false
 }
 
-// macroCallAtCursor compiles content and resolves the macro invocation whose
+// MacroCallAtCursor compiles content and resolves the macro invocation whose
 // source range contains the cursor, if any. The compile uses the tracking env
 // (which records macro calls) so the expansion is recoverable.
-func macroCallAtCursor(an HoverBackend, content string, line, char int) (*celtlint.MacroCall, bool) {
+func MacroCallAtCursor(an HoverBackend, content string, line, char int) (*celtlint.MacroCall, bool) {
 	off, _, _, ok := celtsource.LineByteColOffset(content, line, char)
 	if !ok {
 		return nil, false

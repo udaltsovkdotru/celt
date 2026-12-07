@@ -21,6 +21,20 @@ func IsIdentChar(b byte) bool {
 	return b == '.' || IsIdentByte(b)
 }
 
+// IdentStart returns the byte index where the identifier ending at off begins,
+// scanning back over identifier bytes. off may point just past an identifier
+// (e.g. a completion cursor position after the last typed character), in which
+// case it returns that identifier's start. A non-identifier byte (whitespace,
+// punctuation, a newline) stops the scan, so the result never crosses a token
+// or line boundary.
+func IdentStart(content string, off int) int {
+	start := off
+	for start > 0 && IsIdentByte(content[start-1]) {
+		start--
+	}
+	return start
+}
+
 // SkipString advances past the string literal whose opening quote is at byte
 // index i in content and returns the index just past its closing quote. It
 // handles raw (r/R) and triple-quoted strings as well as ordinary quoted and

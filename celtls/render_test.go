@@ -206,14 +206,14 @@ func TestRenderMacro(t *testing.T) {
 // TestMacroSignature verifies the synthesized generic call form for receiver,
 // global and var-arg macros.
 func TestMacroSignature(t *testing.T) {
-	if got := macroSignature(&celtindex.Macro{Name: "all", ReceiverStyle: true, ArgCount: 2}); got != "recv.all(a1, a2)" {
-		t.Errorf("macroSignature(receiver) = %q", got)
+	if got := MacroSignature(&celtindex.Macro{Name: "all", ReceiverStyle: true, ArgCount: 2}); got != "recv.all(a1, a2)" {
+		t.Errorf("MacroSignature(receiver) = %q", got)
 	}
-	if got := macroSignature(&celtindex.Macro{Name: "has", ArgCount: 1}); got != "has(a1)" {
-		t.Errorf("macroSignature(global) = %q", got)
+	if got := MacroSignature(&celtindex.Macro{Name: "has", ArgCount: 1}); got != "has(a1)" {
+		t.Errorf("MacroSignature(global) = %q", got)
 	}
-	if got := macroSignature(&celtindex.Macro{Name: "map", ReceiverStyle: true, VarArg: true}); got != "recv.map(...)" {
-		t.Errorf("macroSignature(vararg) = %q", got)
+	if got := MacroSignature(&celtindex.Macro{Name: "map", ReceiverStyle: true, VarArg: true}); got != "recv.map(...)" {
+		t.Errorf("MacroSignature(vararg) = %q", got)
 	}
 }
 

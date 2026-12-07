@@ -50,12 +50,12 @@ func renderFunction(f celtindex.Function, receiverElem string) string {
 	for i := range overloads {
 		sigs = append(sigs, overloadSignature(&overloads[i], f.Name))
 	}
-	return codeBlock(strings.Join(sigs, "\n"), f.Desc) + renderExamples(overloadExamples(overloads))
+	return codeBlock(strings.Join(sigs, "\n"), f.Desc) + renderExamples(OverloadExamples(overloads))
 }
 
-// overloadExamples collects the examples declared across the given overloads,
+// OverloadExamples collects the examples declared across the given overloads,
 // deduplicated and preserving order.
-func overloadExamples(overloads []celtindex.Overload) []string {
+func OverloadExamples(overloads []celtindex.Overload) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, o := range overloads {
@@ -121,7 +121,7 @@ func RenderField(f *celtindex.Field) string {
 func renderMacro(m *celtindex.Macro) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "macro %#q", m.Name)
-	if sig := macroSignature(m); sig != "" {
+	if sig := MacroSignature(m); sig != "" {
 		fmt.Fprintf(&b, "\n\n%s", sig)
 	}
 	if m.Desc != "" {
@@ -131,12 +131,12 @@ func renderMacro(m *celtindex.Macro) string {
 	return b.String()
 }
 
-// macroSignature renders a macro's call form from its receiver style, arity
+// MacroSignature renders a macro's call form from its receiver style, arity
 // and var-arg flag. CEL macros carry no typed receiver/argument/result types,
 // so the form is generic: each argument position is "aN" and a var-arg macro
 // ends in "...". This is a display concern, so it lives here rather than in the
 // data-only index.
-func macroSignature(m *celtindex.Macro) string {
+func MacroSignature(m *celtindex.Macro) string {
 	var parts []string
 	for i := range m.ArgCount {
 		parts = append(parts, fmt.Sprintf("a%d", i+1))
