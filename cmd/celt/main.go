@@ -9,6 +9,10 @@
 // subcommand; the format subcommand handles the constructs the formatter
 // supports, and rejects a few it cannot yet preserve (e.g. optional syntax and
 // comprehensions) rather than rewriting them.
+//
+// The generic config loader, format driver and lint driver live in the
+// importable pkg/celtconfig and pkg/celtcmd packages; this command is a thin
+// wrapper that wires them to the flag surface and exit-code policy.
 package main
 
 import (
@@ -31,6 +35,8 @@ import (
 	lintrules "github.com/udaltsovkdotru/celt/celtlint/rules"
 	lsp "github.com/udaltsovkdotru/celt/celtls"
 	"github.com/udaltsovkdotru/celt/celtls/actions"
+	"github.com/udaltsovkdotru/celt/pkg/celtcmd"
+	"github.com/udaltsovkdotru/celt/pkg/celtconfig"
 )
 
 func main() {
@@ -59,22 +65,22 @@ func main() {
 // working directory when empty), descriptor set and CEL env, and constructs
 // the lint analyzer shared by the lint and lsp subcommands. The loaded config
 // is returned for consumers that need it (e.g. the LSP format config).
-func buildAnalyzer(descriptor *string, configDir string) (*celtlint.Analyzer, *config, error) {
-	cfg, err := loadConfig(configDir)
+func buildAnalyzer(descriptor *string, configDir string) (*celtlint.Analyzer, celtconfig.Config, error) {
+	cfg, err := celtconfig.Load(configDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, celtconfig.Config{}, err
 	}
 	fdset, err := loadDescriptorOpt(descriptor)
 	if err != nil {
-		return nil, nil, err
+		return nil, celtconfig.Config{}, err
 	}
-	envOpts, err := cfg.envOptions(fdset)
+	envOpts, err := cfg.EnvOptions(fdset)
 	if err != nil {
-		return nil, nil, err
+		return nil, celtconfig.Config{}, err
 	}
 	env, err := cel.NewEnv(envOpts...)
 	if err != nil {
-		return nil, nil, err
+		return nil, celtconfig.Config{}, err
 	}
 	opts := []celtlint.Option{celtlint.WithConfigProvider(cfg), celtlint.WithRules(lintrules.All()...), celtlint.WithFormatConfig(cfg)}
 	if fdset != nil {
@@ -82,7 +88,7 @@ func buildAnalyzer(descriptor *string, configDir string) (*celtlint.Analyzer, *c
 	}
 	analyzer, err := celtlint.New(env, opts...)
 	if err != nil {
-		return nil, nil, err
+		return nil, celtconfig.Config{}, err
 	}
 	return analyzer, cfg, nil
 }
@@ -118,99 +124,6 @@ func parseLintFlags(args []string) (la *lintArgs, code int) {
 	return &lintArgs{dir: *dir, descriptor: *descriptor, fix: *fix}, 0
 }
 
-// analyzeFiles reads and analyzes each file, returning the linted sources, a
-// flag that an error-severity finding was seen, and a non-zero exit code if a
-// file could not be read.
-func analyzeFiles(analyzer *celtlint.Analyzer, files []string) (results []celtlint.LintedSource, hadError bool, code int) {
-	results = make([]celtlint.LintedSource, 0, len(files))
-	hadError = false
-	for _, f := range files {
-		content, rerr := os.ReadFile(f)
-		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "celt lint: %s: %v\n", f, rerr)
-			return nil, false, 1
-		}
-		findings := analyzer.Analyze(f, string(content))
-		for i := range findings {
-			if findings[i].IsError() {
-				hadError = true
-			}
-		}
-		results = append(results, celtlint.LintedSource{Name: f, Content: string(content), Findings: findings})
-	}
-	return results, hadError, 0
-}
-
-// fixLintResults applies each file's suggested fixes, rejecting edits that
-// introduce a new compile error. It returns the number of files fixed and a
-// non-zero exit code if writing a fixed file fails.
-func fixLintResults(analyzer *celtlint.Analyzer, results []celtlint.LintedSource) (fixed, code int) {
-	fixed = 0
-	for i := range results {
-		newSrc, _, applied := celtlint.ApplyFixes(results[i].Content, results[i].Findings)
-		if !applied {
-			continue
-		}
-		// A candidate fix must not make a file more invalid. The compiler
-		// is consulted directly (independently of whether the compile rule
-		// is enabled), so an edit that introduces a NEW compile error is
-		// rejected even when the original already has one (e.g. an
-		// unrelated `&& bogus`) or when compile findings are disabled.
-		if introducesNewCompileError(analyzer.CompileErrors(newSrc), analyzer.CompileErrors(results[i].Content)) {
-			continue
-		}
-		if err := celtfmt.WriteFile(results[i].Name, []byte(newSrc)); err != nil {
-			fmt.Fprintf(os.Stderr, "celt lint: fix %s: %v\n", results[i].Name, err)
-			return fixed, 1
-		}
-		results[i].Content = newSrc
-		fixed++
-	}
-	return fixed, 0
-}
-
-// reanalyze re-lints the (possibly fixed) in-memory sources, updating their
-// findings in place, and reports whether any error-severity finding remains.
-func reanalyze(analyzer *celtlint.Analyzer, results []celtlint.LintedSource) bool {
-	hadError := false
-	for i := range results {
-		results[i].Findings = analyzer.Analyze(results[i].Name, results[i].Content)
-		for j := range results[i].Findings {
-			if results[i].Findings[j].IsError() {
-				hadError = true
-			}
-		}
-	}
-	return hadError
-}
-
-// renderSummary prints the aggregate check/error/warning/fixable stats.
-func renderSummary(results []celtlint.LintedSource, prog string) {
-	var stats celtlint.Stats
-	stats.Checked = len(results)
-	for _, r := range results {
-		for i := range r.Findings {
-			if r.Findings[i].IsError() {
-				stats.Errors++
-			} else {
-				stats.Warnings++
-			}
-			if r.Findings[i].IsFix() {
-				stats.Fixable++
-			}
-		}
-	}
-	fmt.Fprintln(os.Stderr, celtlint.Summary(stats, prog))
-}
-
-// boolToExit maps whether an error-severity finding was seen to the exit code.
-func boolToExit(hadError bool) int {
-	if hadError {
-		return 1
-	}
-	return 0
-}
-
 func runLint(args []string) int {
 	la, code := parseLintFlags(args)
 	if la == nil {
@@ -224,23 +137,14 @@ func runLint(args []string) int {
 	if err != nil {
 		return fatalf("lint", err)
 	}
-	results, hadError, code := analyzeFiles(analyzer, files)
-	if code != 0 {
-		return code
+	res, err := celtcmd.RunLint(analyzer, files, la.fix, filepath.Base(os.Args[0]))
+	if err != nil {
+		return fatalf("lint", err)
 	}
-	if la.fix {
-		fixed, code := fixLintResults(analyzer, results)
-		if code != 0 {
-			return code
-		}
-		hadError = reanalyze(analyzer, results)
-		fmt.Fprint(os.Stderr, celtlint.RenderAll(results))
-		fmt.Fprintf(os.Stderr, "fixed %d file(s)\n", fixed)
-		return boolToExit(hadError)
+	if res.HadError {
+		return 1
 	}
-	fmt.Fprint(os.Stderr, celtlint.RenderAll(results))
-	renderSummary(results, filepath.Base(os.Args[0]))
-	return boolToExit(hadError)
+	return 0
 }
 
 func runLSP(args []string) int {
@@ -321,30 +225,6 @@ func helpExit(err error) int {
 		return 0
 	}
 	return 2
-}
-
-// introducesNewCompileError reports whether newErrs introduces a compiler error
-// that was not already present at the same frequency in oldErrs. An error whose
-// message never appeared before is new, as is an error that appears more often
-// than it did before (e.g. a second incompatible ternary). When the counts all
-// match, the fix neither adds nor removes an error, so it is allowed. Comparing
-// occurrences rather than distinct messages keeps a candidate from slipping
-// through when the original file already contained the same kind of error.
-func introducesNewCompileError(newErrs, oldErrs []string) bool {
-	oldCount := make(map[string]int, len(oldErrs))
-	for _, e := range oldErrs {
-		oldCount[e]++
-	}
-	newCount := make(map[string]int, len(newErrs))
-	for _, e := range newErrs {
-		newCount[e]++
-	}
-	for msg, n := range newCount {
-		if n > oldCount[msg] {
-			return true
-		}
-	}
-	return false
 }
 
 func fatalf(cmd string, err error) int {

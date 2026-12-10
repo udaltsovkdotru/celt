@@ -1,9 +1,14 @@
-package main
+// Package celtconfig loads the generic celt configuration (.celt.yml / .celt.yaml)
+// into a value that implements celtfmt.Config (the enabled format rules) and
+// celtlint.ConfigProvider (per-rule lint levels and custom configuration). It is
+// intentionally generic — it carries no knowledge of any particular consumer's
+// message vocabulary — so external consumers can reuse it instead of re-parsing
+// their own config file.
+package celtconfig
 
 import (
 	"bytes"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -27,6 +32,53 @@ import (
 // from the current directory.
 var configFileNames = []string{".celt.yaml", ".celt.yml", "celt.yaml", "celt.yml"}
 
+// extraRules are additional lint rules registered by consumers beyond the
+// built-in set. They become known/configurable in the config file so a rule a
+// consumer registers is accepted and its custom settings validated.
+var extraRules []celtlint.Rule
+
+// AddRules registers additional lint rules beyond the built-in celtlint/rules
+// set, making them known (and, when they implement celtlint.Configurable,
+// configurable) in the config file. It must be called before Load, typically
+// from an init or a package-level var in the consumer.
+func AddRules(rules ...celtlint.Rule) {
+	extraRules = append(extraRules, rules...)
+}
+
+// Option configures Load.
+type Option func(*options)
+
+type options struct {
+	// fileNames overrides the config file names searched for, when non-empty.
+	fileNames []string
+	// extra holds additional top-level section names that Load accepts (and
+	// surfaces on Config.Extra) instead of rejecting as unknown.
+	extra map[string]bool
+}
+
+// WithConfigFileNames overrides the config file names the loader searches for
+// while walking up from the start directory. When unset, Load searches for the
+// default names (.celt.yaml / .celt.yml / celt.yaml / celt.yml).
+func WithConfigFileNames(names ...string) Option {
+	return func(o *options) { o.fileNames = append(o.fileNames, names...) }
+}
+
+// WithExtraSections accepts the given additional top-level section names,
+// which Load neither rejects nor parses itself; instead each present section is
+// surfaced on Config.Extra as a raw yaml.Node so the consumer can decode its
+// own domain configuration from the same document. Only sections listed here
+// are allowed; an unlisted top-level key is still rejected as unknown.
+func WithExtraSections(names ...string) Option {
+	return func(o *options) {
+		if o.extra == nil {
+			o.extra = map[string]bool{}
+		}
+		for _, n := range names {
+			o.extra[n] = true
+		}
+	}
+}
+
 // severity names accepted in the lint section.
 var severityNames = map[string]celtlint.Level{
 	"none":  celtlint.LevelOff,
@@ -35,28 +87,36 @@ var severityNames = map[string]celtlint.Level{
 }
 
 // knownLintRules is the set of rule names the config file may configure,
-// derived from the built-in lint rules so a mistyped name is rejected rather
-// than silently ignored.
-var knownLintRules = func() map[string]bool {
+// derived from the built-in lint rules plus any consumer-registered ones, so a
+// mistyped name is rejected rather than silently ignored.
+func knownLintRules() map[string]bool {
 	m := map[string]bool{}
 	for _, r := range lintrules.All() {
 		m[r.Meta().Name] = true
 	}
+	for _, r := range extraRules {
+		m[r.Meta().Name] = true
+	}
 	return m
-}()
+}
 
 // configurableLintRules is the set of lint rules that accept custom
 // configuration, so a settings block under a non-configurable rule (which
 // would otherwise ignore it) is rejected instead of silently unapplied.
-var configurableLintRules = func() map[string]bool {
+func configurableLintRules() map[string]bool {
 	m := map[string]bool{}
 	for _, r := range lintrules.All() {
 		if _, ok := r.(celtlint.Configurable); ok {
 			m[r.Meta().Name] = true
 		}
 	}
+	for _, r := range extraRules {
+		if _, ok := r.(celtlint.Configurable); ok {
+			m[r.Meta().Name] = true
+		}
+	}
 	return m
-}()
+}
 
 // fileConfig is the on-disk YAML shape.
 type fileConfig struct {
@@ -64,28 +124,34 @@ type fileConfig struct {
 	Lint map[string]yaml.Node `yaml:"lint"`
 }
 
-// config implements celtfmt.Config (the enabled format rules), celtlint's
+// Config implements celtfmt.Config (the enabled format rules), celtlint's
 // ConfigProvider (per-rule lint levels + custom config), and carries the
 // declarative CEL environment parsed from the env section.
-type config struct {
-	fmtRules []celtfmt.FormatRule
-	// fmtEnabled records a format rule's explicit enabled/disabled state from
-	// the config file, e.g. the "break-operators" toggle.
+type Config struct {
+	fmtRules   []celtfmt.FormatRule
 	fmtEnabled map[string]bool
-	lint       map[string]lintRuleCfg
+	lint       map[string]LintRuleCfg
 	env        *configenv.Env
+	// Extra holds the raw top-level sections the consumer allowed via
+	// WithExtraSections that are present in the config file. Each node is
+	// decoded from the original document so YAML aliases resolve; consumers
+	// decode it into their own types. Nil when no extra sections are present
+	// or configured.
+	Extra map[string]yaml.Node
 }
 
-type lintRuleCfg struct {
+// LintRuleCfg is the parsed configuration of a single lint rule: its severity
+// override and any custom config bytes.
+type LintRuleCfg struct {
 	level    celtlint.Level
 	hasLevel bool
 	raw      []byte
 }
 
-// envOptions builds the CEL environment options from the declarative env
+// EnvOptions builds the CEL environment options from the declarative env
 // section (extensions, container, variables, functions, macros, types) and,
 // when present, the descriptor type set.
-func (c *config) envOptions(fdset *descriptorpb.FileDescriptorSet) ([]cel.EnvOption, error) {
+func (c Config) EnvOptions(fdset *descriptorpb.FileDescriptorSet) ([]cel.EnvOption, error) {
 	var opts []cel.EnvOption
 	if c.env != nil {
 		o, err := c.env.Options()
@@ -101,11 +167,11 @@ func (c *config) envOptions(fdset *descriptorpb.FileDescriptorSet) ([]cel.EnvOpt
 }
 
 // Rules implements celtfmt.Config.
-func (c *config) Rules() []celtfmt.FormatRule { return c.fmtRules }
+func (c Config) Rules() []celtfmt.FormatRule { return c.fmtRules }
 
 // Enabled implements celtfmt.RuleConfig, reporting a format rule's explicit
 // enabled/disabled override from the config file.
-func (c *config) Enabled(name string) (enabled, configured bool) {
+func (c Config) Enabled(name string) (enabled, configured bool) {
 	if v, ok := c.fmtEnabled[name]; ok {
 		return v, true
 	}
@@ -113,7 +179,7 @@ func (c *config) Enabled(name string) (enabled, configured bool) {
 }
 
 // Level implements celtlint.ConfigProvider.
-func (c *config) Level(name string) (celtlint.Level, bool) {
+func (c Config) Level(name string) (celtlint.Level, bool) {
 	if r, ok := c.lint[name]; ok {
 		return r.level, r.hasLevel
 	}
@@ -121,34 +187,44 @@ func (c *config) Level(name string) (celtlint.Level, bool) {
 }
 
 // Raw implements celtlint.ConfigProvider.
-func (c *config) Raw(name string) ([]byte, bool) {
+func (c Config) Raw(name string) ([]byte, bool) {
 	if r, ok := c.lint[name]; ok {
 		return r.raw, r.raw != nil
 	}
 	return nil, false
 }
 
-// loadConfig loads settings from the first config file found (or defaults if
-// none present) into a single *config that implements celtfmt.Config and
+// Load loads settings from the first config file found (or defaults if none
+// present) into a Config that implements celtfmt.Config and
 // celtlint.ConfigProvider. startDir is the directory to begin the upward search
-// from; an empty string means the process working directory.
-func loadConfig(startDir string) (*config, error) {
-	path := findConfig(startDir)
-	cfg := &config{lint: map[string]lintRuleCfg{}}
+// from; an empty string means the process working directory. Options customize
+// the searched file names and allow additional top-level sections; with no
+// options the default celt behavior applies.
+func Load(startDir string, opts ...Option) (Config, error) {
+	o := options{}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	names := o.fileNames
+	if len(names) == 0 {
+		names = configFileNames
+	}
+	path := findConfig(startDir, names)
+	cfg := &Config{lint: map[string]LintRuleCfg{}}
 	if path == "" {
-		return cfg, nil
+		return *cfg, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return Config{}, err
 	}
-	if err := cfg.parse(data); err != nil {
-		return nil, err
+	if err := cfg.parse(data, o.extra); err != nil {
+		return Config{}, err
 	}
-	return cfg, nil
+	return *cfg, nil
 }
 
-func (c *config) parse(data []byte) error {
+func (c *Config) parse(data []byte, allowedExtra map[string]bool) error {
 	// A second YAML document would be silently ignored by yaml.Unmarshal,
 	// letting an unknown key in it slip past validation. The config format
 	// holds a single document, so reject any additional one.
@@ -169,8 +245,13 @@ func (c *config) parse(data []byte) error {
 		}
 	}
 	// Reject unknown top-level sections (e.g. "linnt") so a mistyped key does
-	// not leave intended settings silently unapplied.
-	if err := rejectUnknownKeys(data, map[string]bool{"fmt": true, "lint": true, "env": true}, "config"); err != nil {
+	// not leave intended settings silently unapplied. Sections the consumer
+	// allowed via WithExtraSections are accepted (and surfaced on Extra).
+	known := map[string]bool{"fmt": true, "lint": true, "env": true}
+	for name := range allowedExtra {
+		known[name] = true
+	}
+	if err := rejectUnknownKeys(data, known, "config"); err != nil {
 		return err
 	}
 	var file fileConfig
@@ -194,6 +275,27 @@ func (c *config) parse(data []byte) error {
 			return err
 		}
 	}
+	return c.parseExtra(data, allowedExtra)
+}
+
+// parseExtra surfaces the consumer's allowed extra sections as raw nodes,
+// decoded from the original document so YAML aliases resolve for the consumer.
+func (c *Config) parseExtra(data []byte, allowedExtra map[string]bool) error {
+	if len(allowedExtra) == 0 {
+		return nil
+	}
+	var root map[string]yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return fmt.Errorf("parse config: %w", err)
+	}
+	for name := range allowedExtra {
+		if node, ok := root[name]; ok {
+			if c.Extra == nil {
+				c.Extra = map[string]yaml.Node{}
+			}
+			c.Extra[name] = node
+		}
+	}
 	return nil
 }
 
@@ -208,7 +310,7 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func (c *config) parseFmtRule(name string, node *yaml.Node) error {
+func (c *Config) parseFmtRule(name string, node *yaml.Node) error {
 	switch name {
 	case "indent":
 		var s string
@@ -238,16 +340,20 @@ func (c *config) parseFmtRule(name string, node *yaml.Node) error {
 	return nil
 }
 
-func (c *config) parseLintRule(name string, node *yaml.Node) error {
+// parseLintRule parses a single lint rule entry, applying the strict
+// validation: a YAML alias is dereferenced, an unknown rule name is rejected,
+// a shorthand severity is accepted, and custom settings on a non-configurable
+// rule are rejected.
+func (c *Config) parseLintRule(name string, node *yaml.Node) error {
 	// Dereference a YAML alias so a severity shared via an anchor (e.g.
 	// `misspell: *sev`) is seen as its scalar value rather than an alias node.
 	for node.Kind == yaml.AliasNode && node.Alias != nil {
 		node = node.Alias
 	}
-	if !knownLintRules[name] {
+	if !knownLintRules()[name] {
 		return fmt.Errorf("lint.%s: unknown lint rule", name)
 	}
-	rc := lintRuleCfg{}
+	rc := LintRuleCfg{}
 	// Support the shorthand <name>: <severity>, keeping default config.
 	if node.Kind == yaml.ScalarNode {
 		sev := strings.TrimSpace(node.Value)
@@ -290,7 +396,7 @@ func (c *config) parseLintRule(name string, node *yaml.Node) error {
 	} else {
 		// A rule that cannot consume custom settings must reject them here;
 		// otherwise they would be silently ignored. Name the offending key.
-		if !configurableLintRules[name] {
+		if !configurableLintRules()[name] {
 			keys := sortedKeys(m)
 			return fmt.Errorf("lint.%s: unknown config key %q", name, keys[0])
 		}
@@ -322,8 +428,8 @@ func rejectUnknownKeys(data []byte, known map[string]bool, ctx string) error {
 }
 
 // findConfig searches upward from startDir (the process working directory when
-// empty) for the first project config file.
-func findConfig(startDir string) string {
+// empty) for the first project config file, testing names in order.
+func findConfig(startDir string, names []string) string {
 	dir := startDir
 	if dir == "" {
 		var err error
@@ -341,7 +447,7 @@ func findConfig(startDir string) string {
 		dir = abs
 	}
 	for {
-		for _, name := range configFileNames {
+		for _, name := range names {
 			p := filepath.Join(dir, name)
 			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 				return p
@@ -352,124 +458,5 @@ func findConfig(startDir string) string {
 			return ""
 		}
 		dir = parent
-	}
-}
-
-type formatMode int
-
-const (
-	formatPrint formatMode = iota
-	formatWrite
-	formatCheck
-)
-
-// runFormat implements the "format" subcommand.
-func runFormat(args []string) int {
-	fs := flag.NewFlagSet("format", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	write := fs.Bool("write", false, "write result to the source file instead of stdout")
-	check := fs.Bool("check", false, "report files that are not formatted and exit 1 (no writes)")
-	fs.Usage = func() { subUsage(fs, "usage: celt format [flags]", "Format .cel files.") }
-	if err := fs.Parse(args); err != nil {
-		return helpExit(err)
-	}
-
-	if *write && *check {
-		fmt.Fprintln(os.Stderr, "format: --write and --check are mutually exclusive")
-		fs.Usage()
-		return 2
-	}
-	mode := formatPrint
-	switch {
-	case *write:
-		mode = formatWrite
-	case *check:
-		mode = formatCheck
-	}
-	files := fs.Args()
-	if len(files) == 0 {
-		files = []string{"-"}
-	}
-
-	status := 0
-	dirty := 0
-	for _, f := range files {
-		wasDirty, err := formatOneFile(f, mode)
-		if err != nil {
-			status = 1
-			continue
-		}
-		if wasDirty {
-			fmt.Fprintln(os.Stderr, f)
-			dirty++
-		}
-	}
-	if dirty > 0 {
-		// --check reports files that need formatting and exits 1.
-		if mode == formatCheck {
-			fmt.Fprintf(os.Stderr, "format: %d file(s) not formatted\n", dirty)
-			return 1
-		}
-		// --write reports files it rewrote as a successful operation (exit 0).
-		fmt.Fprintf(os.Stderr, "format: %d file(s) rewritten\n", dirty)
-	}
-	return status
-}
-
-// formatOneFile formats a single file (or stdin) in the given mode, returning
-// whether it was dirty and any error (already reported to stderr).
-func formatOneFile(f string, mode formatMode) (wasDirty bool, err error) {
-	if f == "-" && mode == formatWrite {
-		// Reject before reading stdin: there is no file to write on stdin,
-		// and waiting on an open stdin would hang the command.
-		fmt.Fprintln(os.Stderr, "format: -: --write requires a file, not stdin")
-		return false, errors.New("stdin write not supported")
-	}
-	// Resolve the config from the target file's project (not the launch
-	// directory) so an absolute path formatted from a parent uses the same
-	// style as the project. Stdin uses the working directory. Validate the
-	// config before writing any file or reading stdin so an invalid config is
-	// reported without blocking on an open stdin pipe.
-	fileCfg, ferr := loadConfig(filepath.Dir(f))
-	if ferr != nil {
-		fmt.Fprintf(os.Stderr, "format: %s: %v\n", f, ferr)
-		return false, ferr
-	}
-	src, rerr := readInput(f)
-	if rerr != nil {
-		fmt.Fprintf(os.Stderr, "format: %s: %v\n", f, rerr)
-		return false, rerr
-	}
-	return formatFile(f, src, fileCfg, mode)
-}
-
-func readInput(f string) ([]byte, error) {
-	if f == "-" {
-		return io.ReadAll(os.Stdin)
-	}
-	return os.ReadFile(f)
-}
-
-func formatFile(f string, src []byte, cfg celtfmt.Config, mode formatMode) (wasDirty bool, err error) {
-	formatted, ferr := celtfmt.Format(string(src), cfg)
-	if ferr != nil {
-		return false, ferr
-	}
-	changed := formatted != string(src)
-	switch mode {
-	case formatCheck:
-		return changed, nil
-	case formatWrite:
-		if changed {
-			return true, celtfmt.WriteFile(f, []byte(formatted))
-		}
-		return false, nil
-	default:
-		// Report a failed stdout write (e.g. redirected to a full device) as an
-		// error rather than claiming success with no output produced.
-		if _, werr := fmt.Print(formatted); werr != nil {
-			return false, fmt.Errorf("write stdout: %w", werr)
-		}
-		return false, nil
 	}
 }
